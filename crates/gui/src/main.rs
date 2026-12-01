@@ -392,6 +392,16 @@ impl ViewerState {
     }
 }
 
+/// Quick view: what the passive pane shows — the file under the active pane's
+/// cursor, reloaded when the cursor moves ([`GuiApp::refresh_quick`]).
+struct QuickState {
+    /// The entry the current content belongs to (`None`: nothing viewable).
+    target: Option<PathBuf>,
+    preview: Option<Preview>,
+    /// Why there is no preview (a folder under the cursor, a read error…).
+    error: Option<String>,
+}
+
 struct GuiApp {
     session: Session,
     pal: Pal,
@@ -399,6 +409,8 @@ struct GuiApp {
     applied_theme: Option<String>,
     dialog: Option<Dialog>,
     viewer: Option<ViewerState>,
+    /// Quick-view content of the passive pane (`None` until it is drawn).
+    quick: Option<QuickState>,
     /// A command running in the background: its text and where the result arrives.
     running: Option<RunningCommand>,
     /// Tab completion in dialogs: the state, and the last result together with
@@ -433,6 +445,7 @@ impl GuiApp {
             session,
             dialog: None,
             running: None,
+            quick: None,
             completer: Completer::default(),
             recall: Recall::default(),
             recall_text: String::new(),
@@ -488,8 +501,20 @@ impl GuiApp {
             .resizable(true)
             .default_width((ctx.content_rect().width() * 0.5).max(260.0))
             .min_width(200.0)
-            .show(ctx, |ui| self.pane(ui, LEFT));
-        egui::CentralPanel::default().show(ctx, |ui| self.pane(ui, RIGHT));
+            .show(ctx, |ui| {
+                if self.session.quick_view && self.session.active != LEFT {
+                    self.quick_pane(ui, LEFT);
+                } else {
+                    self.pane(ui, LEFT);
+                }
+            });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.session.quick_view && self.session.active != RIGHT {
+                self.quick_pane(ui, RIGHT);
+            } else {
+                self.pane(ui, RIGHT);
+            }
+        });
 
         self.show_dialog(ctx);
         self.show_viewer(ctx);
@@ -589,6 +614,14 @@ impl GuiApp {
                 .clicked()
             {
                 self.view_cursor(true);
+            }
+            let mut quick = self.session.quick_view;
+            if ui
+                .checkbox(&mut quick, "quick view")
+                .on_hover_text("v — the other pane previews the file under the cursor")
+                .changed()
+            {
+                self.session.quick_view = quick;
             }
             ui.separator();
 
@@ -836,6 +869,102 @@ impl GuiApp {
         if let Some(action) = action {
             self.apply_action(side, action);
         }
+    }
+
+    /// The passive pane while quick view is on: a live preview of the file
+    /// under the active pane's cursor, following it as the selection moves.
+    fn quick_pane(&mut self, ui: &mut egui::Ui, side: usize) {
+        let pal = self.pal;
+        let mut activate = false;
+        ui.horizontal(|ui| {
+            let tag_text = if side == LEFT { " LEFT " } else { " RIGHT " };
+            let tag = egui::Button::new(
+                egui::RichText::new(tag_text)
+                    .monospace()
+                    .size(11.0)
+                    .strong()
+                    .color(pal.dim),
+            )
+            .small();
+            if ui.add(tag).clicked() {
+                activate = true;
+            }
+            let name = self
+                .session
+                .pane()
+                .cursor_entry()
+                .map(|entry| entry.name.clone())
+                .unwrap_or_default();
+            ui.label(
+                egui::RichText::new(format!("Quick view — {name}"))
+                    .monospace()
+                    .size(12.0)
+                    .color(pal.text),
+            );
+        });
+
+        // Clicking the pane's tag makes it active; quick view then swaps sides,
+        // and the preview follows the new active pane.
+        if activate {
+            self.apply_action(side, PaneAction::Activate);
+        }
+        self.refresh_quick();
+        let theme = self.session.theme.clone();
+        if let Some(quick) = &self.quick {
+            let Some(preview) = &quick.preview else {
+                let error = quick
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "nothing to preview".into());
+                ui.label(egui::RichText::new(error).color(pal.error));
+                return;
+            };
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {} lines",
+                    human_size(preview.size),
+                    preview.line_count()
+                ))
+                .size(11.0)
+                .color(pal.dim),
+            );
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let lines = &preview.lines;
+            egui::ScrollArea::both()
+                .id_salt(("quick-rows", side))
+                .auto_shrink([false, false])
+                .show_rows(ui, VIEWER_ROW, lines.len(), |ui, range| {
+                    for line in &lines[range] {
+                        let galley = ui.painter().layout_job(layout_line(line, &theme, &pal));
+                        let width = galley.size().x.max(ui.available_width());
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(width, VIEWER_ROW),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().galley(rect.min, galley, pal.text);
+                    }
+                });
+        }
+    }
+
+    /// Bring the quick-view pane in step with the cursor: reload the file only
+    /// when the entry under the cursor or the active pane changed.
+    fn refresh_quick(&mut self) {
+        let target = self.session.pane().cursor_entry().map(|e| e.path.clone());
+        if let Some(quick) = &self.quick
+            && quick.target == target
+        {
+            return;
+        }
+        let (preview, error) = match self.session.quick_view_preview(VIEWER_COLS, VIEWER_ROWS) {
+            Ok(preview) => (Some(preview), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        self.quick = Some(QuickState {
+            target,
+            preview,
+            error,
+        });
     }
 
     /// How many rows PageUp / PageDown move: what the active list shows.
@@ -2185,6 +2314,63 @@ mod tests {
             app.session.pane().sort_dir,
             bifold_core::sort::SortDir::Desc
         );
+    }
+
+    #[test]
+    fn quick_view_previews_the_cursor_file_and_follows_it() {
+        let (dir, mut app) = fixture();
+        fs::create_dir(dir.path().join("left/folder")).unwrap();
+        app.session.panes[LEFT].reload();
+        let at = |app: &GuiApp, name: &str| {
+            app.session.panes[LEFT]
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .unwrap()
+        };
+
+        // The toggle goes through the keymap like any action.
+        app.session.apply(bifold_core::keys::Action::QuickView, 10);
+        assert!(app.session.quick_view);
+        app.session.panes[LEFT].cursor = at(&app, "a.txt");
+        run_frames(&mut app, 2);
+        let quick = app.quick.as_ref().expect("the pane refreshed it");
+        let preview = quick.preview.as_ref().expect("a file is under the cursor");
+        assert_eq!(preview.plain_lines(), ["hello"]);
+        assert_eq!(quick.target, Some(preview.path.clone()));
+
+        // The cursor moves: the passive pane follows.
+        app.session.panes[LEFT].cursor = at(&app, "b.md");
+        run_frames(&mut app, 2);
+        let quick = app.quick.as_ref().expect("refreshed");
+        assert_eq!(
+            quick
+                .preview
+                .as_ref()
+                .expect("b.md is a file")
+                .plain_lines(),
+            ["# b"]
+        );
+
+        // A folder is explained, not previewed.
+        app.session.panes[LEFT].cursor = at(&app, "folder");
+        run_frames(&mut app, 2);
+        let quick = app.quick.as_ref().expect("refreshed");
+        assert!(quick.preview.is_none());
+        assert!(
+            quick
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("folders"),
+            "{:?}",
+            quick.error
+        );
+
+        // Off again: the folder listing comes back (the passive pane lists).
+        app.session.apply(bifold_core::keys::Action::QuickView, 10);
+        assert!(!app.session.quick_view);
+        run_frames(&mut app, 1);
     }
 
     fn frame(ctx: &egui::Context, app: &mut GuiApp) {

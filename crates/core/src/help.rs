@@ -123,9 +123,9 @@ pub fn pages(map: &Keymap, ctx: &HelpContext) -> Vec<HelpPage> {
         heading("Look"),
         key(
             map,
-            &[A::View, A::ViewHex],
+            &[A::View, A::ViewHex, A::QuickView],
             1,
-            "view a file / view it as hex",
+            "view a file / as hex / quick view in the other pane",
         ),
         key(
             map,
@@ -184,6 +184,9 @@ pub fn pages(map: &Keymap, ctx: &HelpContext) -> Vec<HelpPage> {
         heading("Viewing files"),
         note(
             "Text opens as text. Binary files open as a hex dump (offset, 16 bytes, ASCII) instead of being refused.",
+        ),
+        note(
+            "Quick view turns the other pane into a preview of the file under the cursor; it follows the cursor as it moves. Press it again to bring the folder listing back.",
         ),
         vkey(
             map,

@@ -20,6 +20,11 @@ All notable changes to Bifold are recorded here. The format follows
 
 ### Added
 
+- Quick view (`v`, action `quick_view`, a **quick view** checkbox on the desktop):
+  the passive pane stops listing its folder and instead previews the file under
+  the active pane's cursor — text, or a hex dump for binary, through the
+  configured previewer. The preview follows the cursor as the selection moves;
+  `v` again brings the folder listing back. Session state only, not saved.
 - The Go to dialog (`g`) has a shortcuts list: Home, every mounted volume, and your own
   folders from a new `[shortcuts]` table. Five rows show and a longer list scrolls;
   Up/Down pick, Ctrl+S saves the folder in the field as a shortcut, Delete forgets it

@@ -45,6 +45,7 @@ KEYS (defaults — rebind in [keys] / [viewer_keys] of ~/.config/bifold/config.t
     Space mark item          F2 rename      F3 view      F4 hex view   F5 copy
     e edit in your editor ($VISUAL, $EDITOR or `editor` in the config)
     F6 move                  F7 new folder  F8 delete
+    v quick view (the other pane previews the file under the cursor)
     Ctrl+A mark all          Ctrl+D clear marks
     . hidden files           s sort key     o sort order
     / filter                 g go to (volumes, shortcuts)   r refresh     h / ? help (h is fixed)   q quit
@@ -415,6 +416,7 @@ mod tests {
             "t cycle colour theme",
             "h / ? help",
             "Tab switch pane",
+            "v quick view",
         ] {
             assert!(HELP.contains(key), "help must mention {key}");
         }

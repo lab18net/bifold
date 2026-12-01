@@ -103,7 +103,7 @@ cargo build --release
 | `r` | refresh | `b` / `f` | back / forward |
 | `h` | help (fixed) | `t` | cycle colour theme |
 | `!` | run any command in this folder | `e` | edit the file in your editor |
-| `q` / `Ctrl+C` | quit | | |
+| `q` / `Ctrl+C` | quit | `v` | quick view: the other pane previews the file under the cursor |
 
 Esc closes dialogs, clears the filter and the selection. Prompts accept
 `~/…` paths; copy and move are pre-filled with the other pane's directory.

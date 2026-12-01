@@ -33,6 +33,9 @@ impl TransferKind {
 pub struct Session {
     pub panes: [Pane; 2],
     pub active: usize,
+    /// Quick view: the passive pane previews the file under the active pane's
+    /// cursor instead of listing its folder. Session-only state, like a filter.
+    pub quick_view: bool,
     pub jobs: JobRunner,
     pub config: Config,
     pub keymap: Keymap,
@@ -66,6 +69,7 @@ impl Session {
         let mut session = Self {
             panes: [Pane::new(left), Pane::new(right)],
             active: LEFT,
+            quick_view: false,
             jobs: JobRunner::new(),
             config,
             keymap,
@@ -462,6 +466,18 @@ impl Session {
                 self.pane_mut().toggle_sort_dir();
                 true
             }
+            Action::QuickView => {
+                self.quick_view = !self.quick_view;
+                self.message = Some(
+                    if self.quick_view {
+                        "quick view: the other pane previews the file under the cursor"
+                    } else {
+                        "quick view off"
+                    }
+                    .into(),
+                );
+                return true;
+            }
             Action::CycleTheme => {
                 self.cycle_theme();
                 return true;
@@ -520,6 +536,21 @@ impl Session {
         force_hex: bool,
     ) -> Result<Preview> {
         preview::load(path, &self.preview_options(width, height, force_hex))
+    }
+
+    /// What the quick-view pane shows: the file under the active pane's cursor.
+    /// A folder or an empty listing is an error the front end renders there.
+    pub fn quick_view_preview(&self, width: u16, height: u16) -> Result<Preview> {
+        let entry = self
+            .pane()
+            .cursor_entry()
+            .ok_or_else(|| Error::invalid("nothing under the cursor"))?;
+        if entry.is_dir() {
+            return Err(Error::invalid(
+                "folders are not previewed — Enter opens one",
+            ));
+        }
+        self.preview(&entry.path, width, height, false)
     }
 
     // -- operations ---------------------------------------------------------
@@ -1107,6 +1138,58 @@ mod tests {
         assert_eq!(
             preview.title(),
             "$ echo hi; exit 2  [output]  (ran: echo hi; exit 2 — exit 2)"
+        );
+    }
+
+    #[test]
+    fn quick_view_toggles_and_reports_itself() {
+        let dir = fixture();
+        let mut session = Session::new_at(&dir.path().join("left"), &dir.path().join("right"));
+        assert!(!session.quick_view);
+        assert!(session.apply(Action::QuickView, 10));
+        assert!(session.quick_view);
+        assert!(
+            session.status().contains("quick view"),
+            "{}",
+            session.status()
+        );
+        assert!(session.apply(Action::QuickView, 10));
+        assert!(!session.quick_view);
+        assert_eq!(session.status(), "quick view off");
+    }
+
+    #[test]
+    fn quick_view_previews_the_cursor_file_and_refuses_folders() {
+        let dir = fixture();
+        fs::create_dir(dir.path().join("left/sub")).unwrap();
+        let mut session = Session::new_at(&dir.path().join("left"), &dir.path().join("right"));
+
+        let at = |s: &Session, side: usize, name: &str| {
+            s.panes[side]
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .unwrap()
+        };
+
+        session.panes[LEFT].cursor = at(&session, LEFT, "a.txt");
+        let preview = session.quick_view_preview(20, 5).unwrap();
+        assert_eq!(preview.kind, preview::PreviewKind::Text);
+        assert_eq!(preview.plain_lines(), ["aaa"]);
+        assert!(preview.title().starts_with("a.txt"), "{}", preview.title());
+
+        // The cursor follows the selection: the preview changes with it.
+        session.panes[LEFT].cursor = at(&session, LEFT, "sub");
+        let err = session.quick_view_preview(20, 5).unwrap_err();
+        assert!(err.to_string().contains("folders"), "{err}");
+
+        // The active pane decides: switching panes previews the other listing.
+        session.switch();
+        fs::write(dir.path().join("right/alone.txt"), b"one").unwrap();
+        session.panes[RIGHT].reload();
+        assert_eq!(
+            session.quick_view_preview(20, 5).unwrap().plain_lines(),
+            ["one"]
         );
     }
 

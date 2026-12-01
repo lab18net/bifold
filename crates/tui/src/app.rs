@@ -108,6 +108,20 @@ pub struct Viewer {
     pub wrap: bool,
 }
 
+/// Quick view: what the passive pane shows — the file under the active pane's
+/// cursor, kept in step with it by [`App::refresh_quick`].
+#[derive(Debug, Clone)]
+pub struct QuickPreview {
+    /// The entry the current content belongs to (`None`: nothing viewable).
+    pub target: Option<PathBuf>,
+    /// The cells the content was laid out for; a resize reloads it.
+    pub width: u16,
+    pub height: u16,
+    pub preview: Option<Preview>,
+    /// Why there is no preview (a folder under the cursor, a read error…).
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub enum Mode {
     #[default]
@@ -137,6 +151,8 @@ pub struct App {
     pub pending_edit: Option<(String, PathBuf)>,
     /// Ctrl+O: the event loop should switch to the real terminal.
     pub show_terminal: bool,
+    /// Quick view content for the passive pane ([`None`] until it is drawn).
+    pub quick: Option<QuickPreview>,
 }
 
 impl App {
@@ -150,7 +166,33 @@ impl App {
             pending_run: None,
             pending_edit: None,
             show_terminal: false,
+            quick: None,
         }
+    }
+
+    /// Bring the quick-view pane in step with the cursor: reload the file only
+    /// when the entry under the cursor, the active pane or the pane size
+    /// changed. Called by the renderer, which knows the real area.
+    pub fn refresh_quick(&mut self, width: u16, height: u16) {
+        let target = self.session.pane().cursor_entry().map(|e| e.path.clone());
+        if let Some(quick) = &self.quick
+            && quick.target == target
+            && quick.width == width
+            && quick.height == height
+        {
+            return;
+        }
+        let (preview, error) = match self.session.quick_view_preview(width, height) {
+            Ok(preview) => (Some(preview), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        self.quick = Some(QuickPreview {
+            target,
+            width,
+            height,
+            preview,
+            error,
+        });
     }
 
     pub fn tick(&mut self) {
@@ -828,6 +870,63 @@ mod tests {
         }
         app.on_key(key(KeyCode::Esc));
         assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn v_toggles_quick_view_and_the_cursor_moves_it() {
+        let (dir, mut app) = fixture();
+        fs::write(dir.path().join("left/b.txt"), b"second").unwrap();
+        app.session.pane_mut().reload();
+
+        app.on_key(key(KeyCode::Char('v')));
+        assert!(app.session.quick_view);
+        app.on_key(key(KeyCode::Char('v')));
+        assert!(!app.session.quick_view, "the same key turns it off");
+
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Down));
+        app.refresh_quick(40, 10);
+        let quick = app.quick.as_ref().expect("refreshed");
+        let preview = quick.preview.as_ref().expect("a file is under the cursor");
+        assert_eq!(preview.title(), "b.txt");
+        assert_eq!(preview.plain_lines(), ["second"]);
+        assert!(quick.error.is_none());
+
+        // An unchanged cursor and size reload nothing: the file even changed on
+        // disk in the meantime, and the pane keeps what it loaded before.
+        fs::write(dir.path().join("left/b.txt"), b"rewritten").unwrap();
+        app.refresh_quick(40, 10);
+        let preview = app.quick.as_ref().expect("refreshed");
+        let preview = preview.preview.as_ref().expect("still a file");
+        assert_eq!(
+            preview.plain_lines(),
+            ["second"],
+            "no reload without a change"
+        );
+
+        // A folder under the cursor shows the reason instead of content.
+        fs::create_dir(dir.path().join("left/sub")).unwrap();
+        app.session.pane_mut().reload();
+        let at = app
+            .session
+            .pane()
+            .entries
+            .iter()
+            .position(|e| e.name == "sub")
+            .unwrap();
+        app.session.pane_mut().cursor = at;
+        app.refresh_quick(40, 10);
+        let quick = app.quick.as_ref().expect("refreshed");
+        assert!(quick.preview.is_none());
+        assert!(
+            quick
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("folders"),
+            "{:?}",
+            quick.error
+        );
     }
 
     #[test]

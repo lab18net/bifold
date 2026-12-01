@@ -110,8 +110,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         frame.render_widget(Block::default().style(Style::new().bg(pal.bg)), area);
     }
 
-    draw_pane(frame, app, pal, 0, panes[0]);
-    draw_pane(frame, app, pal, 1, panes[1]);
+    for side in [0usize, 1] {
+        if app.session.quick_view && side != app.session.active {
+            draw_quick_view(frame, app, pal, &theme, panes[side]);
+        } else {
+            draw_pane(frame, app, pal, side, panes[side]);
+        }
+    }
     draw_footer(frame, app, pal, rows[1]);
 
     let mode = app.mode.clone();
@@ -266,6 +271,58 @@ fn draw_pane(frame: &mut Frame, app: &mut App, pal: &Pal, side: usize, area: Rec
     frame.render_widget(Paragraph::new(lines), inner);
     app.viewport[side] = list_height;
     app.session.panes[side].clamp(list_height);
+}
+
+/// The passive pane while quick view is on: a viewer for the file under the
+/// active pane's cursor, following it as the selection moves.
+fn draw_quick_view(frame: &mut Frame, app: &mut App, pal: &Pal, theme: &Theme, area: Rect) {
+    let off = app
+        .session
+        .keymap
+        .hints(&[(Action::QuickView, "back to folders")]);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(Style::new().fg(pal.border_off))
+        .title(Span::styled(" Quick view ", Style::new().fg(pal.dim)))
+        .title_bottom(Span::styled(format!(" {off} "), Style::new().fg(pal.faint)));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 4 || inner.height < 2 {
+        return;
+    }
+    app.refresh_quick(inner.width, inner.height);
+
+    let mut lines: Vec<Line> = Vec::with_capacity(inner.height as usize);
+    if let Some(quick) = app.quick.as_ref() {
+        match &quick.preview {
+            Some(preview) => {
+                lines.push(Line::from(Span::styled(
+                    format!(" {}  —  {}  ", preview.title(), human_size(preview.size)),
+                    Style::new().fg(pal.faint),
+                )));
+                let room = (inner.height as usize).saturating_sub(1);
+                lines.extend(
+                    preview
+                        .lines
+                        .iter()
+                        .take(room)
+                        .map(|line| styled_line(line, theme)),
+                );
+            }
+            None => {
+                let error = quick
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "nothing to preview".into());
+                lines.push(Line::from(Span::styled(
+                    format!(" {error} "),
+                    Style::new().fg(pal.error),
+                )));
+            }
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, pal: &Pal, area: Rect) {
@@ -847,6 +904,49 @@ mod tests {
 
     fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
         crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn quick_view_replaces_the_passive_pane_and_follows_the_cursor() {
+        let (dir, mut app) = fixture();
+        fs::write(dir.path().join("left/one.txt"), b"first body").unwrap();
+        fs::write(dir.path().join("left/two.md"), b"second body").unwrap();
+        app.session.pane_mut().reload();
+        let at = app
+            .session
+            .pane()
+            .entries
+            .iter()
+            .position(|e| e.name == "one.txt")
+            .unwrap();
+        app.session.pane_mut().cursor = at;
+
+        press(&mut app, 'v');
+        let screen = render(&mut app, 100, 24);
+        assert!(screen.contains("Quick view"), "{screen}");
+        assert!(screen.contains("first body"), "{screen}");
+        assert!(
+            !screen.contains("(empty)"),
+            "the passive pane no longer lists its folder: {screen}"
+        );
+
+        // Moving the cursor replaces the content of the viewer pane.
+        app.on_key(key(crossterm::event::KeyCode::Down));
+        let screen = render(&mut app, 100, 24);
+        assert!(screen.contains("second body"), "{screen}");
+        assert!(!screen.contains("first body"), "{screen}");
+
+        // The same key brings the folder listing back.
+        press(&mut app, 'v');
+        let screen = render(&mut app, 100, 24);
+        assert!(screen.contains("(empty)"), "{screen}");
+        assert!(!screen.contains("second body"), "{screen}");
+
+        // Quick view survives tiny terminals too.
+        press(&mut app, 'v');
+        for (w, h) in [(12u16, 4u16), (30, 5), (200, 60)] {
+            assert!(!render(&mut app, w, h).is_empty(), "{w}x{h}");
+        }
     }
 
     #[test]
