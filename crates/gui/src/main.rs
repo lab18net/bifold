@@ -15,6 +15,7 @@ use bifold_core::help::{self, HelpLine};
 use bifold_core::history::Recall;
 use bifold_core::job::Phase;
 use bifold_core::keys::{Action, Key, KeySpec, ViewerAction};
+use bifold_core::places::{self, PlaceKind, PlaceList};
 use bifold_core::preview::{Preview, PreviewKind};
 use bifold_core::session::{LEFT, RIGHT, Session};
 use bifold_core::style::{Color as CoreColor, StyledLine};
@@ -111,6 +112,42 @@ fn visuals_for(theme: &Theme, pal: &Pal) -> egui::Visuals {
 }
 
 const ROW_HEIGHT: f32 = 21.0;
+
+/// A pane list's scroll state as the last frame left it.
+#[derive(Debug, Clone, Copy, Default)]
+struct PaneView {
+    offset: f32,
+    height: f32,
+    /// Row height plus egui's gap, as measured.
+    stride: f32,
+}
+
+/// Where to scroll so that row `cursor` is visible, moving as little as possible:
+/// `None` when it already is (the list must not jump under the cursor), one row of
+/// context past the edge when it is just outside, centred when it is far away.
+/// `stride` is a row plus the gap egui puts between rows.
+fn reveal_offset(cursor: usize, rows: usize, stride: f32, view: PaneView) -> Option<f32> {
+    let height = if view.height > 0.0 {
+        view.height
+    } else {
+        600.0
+    };
+    let top = cursor as f32 * stride;
+    let bottom = top + ROW_HEIGHT;
+    let end = view.offset + height;
+    let target = if top >= view.offset && bottom <= end {
+        return None;
+    } else if top < view.offset && view.offset - top <= height {
+        top - stride
+    } else if top >= view.offset && bottom - end <= height {
+        bottom - height + stride
+    } else {
+        top - (height - ROW_HEIGHT) / 2.0
+    };
+    let max = (rows as f32 * stride - height).max(0.0);
+    let target = target.clamp(0.0, max);
+    ((target - view.offset).abs() > 0.5).then_some(target)
+}
 const VIEWER_ROW: f32 = 15.0;
 const VIEWER_PAGE: usize = 30;
 /// Size (in character cells) reported to the previewer; the window is not cell-based.
@@ -150,11 +187,15 @@ fn main() -> eframe::Result {
     let no_config = args.no_config;
     let mut session = Session::new(config);
     session.report_config_problem(config_problem);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1240.0, 780.0])
+        .with_min_inner_size([820.0, 480.0])
+        .with_title(format!("{APP_NAME} {VERSION}"));
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 780.0])
-            .with_min_inner_size([820.0, 480.0])
-            .with_title(format!("{APP_NAME} {VERSION}")),
+        viewport,
         ..Default::default()
     };
 
@@ -168,6 +209,15 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+/// The window, Dock and Cmd+Tab icon. Without one eframe uses egui's own (a white
+/// "e" on black) and, on macOS, applies it at run time over the `.app` bundle's
+/// icon, so it has to be given here. Same art as `packaging/macos/Bifold.icns`.
+fn app_icon() -> Option<std::sync::Arc<egui::IconData>> {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .ok()
+        .map(std::sync::Arc::new)
 }
 
 #[derive(Debug, Default)]
@@ -359,11 +409,16 @@ struct GuiApp {
     /// recall put in the field (any other text means the user edited it).
     recall: Recall,
     recall_text: String,
+    /// The shortcuts under the Go to field, and what Add / remove just did.
+    places: Option<PlaceList>,
+    places_notice: Option<String>,
     help: bool,
     help_tab: usize,
     /// The toolbar filter box has keyboard focus: let it have the keys.
     typing: bool,
     reveal: [bool; 2],
+    /// Where each pane's list is scrolled to, as of the last frame.
+    view: [PaneView; 2],
     /// Whether quitting writes the config file. Off by default so tests never
     /// touch the real one; `run` turns it on (unless `--no-config`).
     persist: bool,
@@ -381,12 +436,15 @@ impl GuiApp {
             completer: Completer::default(),
             recall: Recall::default(),
             recall_text: String::new(),
+            places: None,
+            places_notice: None,
             tab_view: None,
             viewer: None,
             help: false,
             help_tab: 0,
             typing: false,
             reveal: [false; 2],
+            view: [PaneView::default(); 2],
             persist: false,
         }
     }
@@ -673,12 +731,18 @@ impl GuiApp {
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("rows", side))
             .auto_shrink([false, false]);
-        if reveal {
-            let offset = (pane.cursor as f32 * ROW_HEIGHT - 80.0).max(0.0);
+        if reveal
+            && let Some(offset) = reveal_offset(
+                pane.cursor,
+                pane.entries.len(),
+                row_stride(ui),
+                self.view[side],
+            )
+        {
             scroll = scroll.vertical_scroll_offset(offset);
         }
 
-        scroll.show_rows(ui, ROW_HEIGHT, pane.entries.len(), |ui, range| {
+        let scrolled = scroll.show_rows(ui, ROW_HEIGHT, pane.entries.len(), |ui, range| {
             for index in range {
                 let Some(entry) = pane.entries.get(index) else {
                     continue;
@@ -763,9 +827,24 @@ impl GuiApp {
                 }
             }
         });
+        self.view[side] = PaneView {
+            offset: scrolled.state.offset.y,
+            height: scrolled.inner_rect.height(),
+            stride: row_stride(ui),
+        };
 
         if let Some(action) = action {
             self.apply_action(side, action);
+        }
+    }
+
+    /// How many rows PageUp / PageDown move: what the active list shows.
+    fn page_rows(&self) -> usize {
+        let view = self.view[self.session.active];
+        if view.height > 0.0 && view.stride > 0.0 {
+            ((view.height / view.stride) as usize).max(1)
+        } else {
+            24
         }
     }
 
@@ -863,8 +942,14 @@ impl GuiApp {
             // No dialog open: the next one starts a fresh walk through the history.
             self.recall.reset();
             self.recall_text.clear();
+            self.places = None;
+            self.places_notice = None;
             return;
         };
+        let go_to = matches!(dialog.kind, DialogKind::GoTo);
+        if go_to && self.places.is_none() {
+            self.places = Some(self.session.place_list());
+        }
         let mut submit = false;
         let mut cancel = false;
         let title = dialog.kind.title();
@@ -875,6 +960,11 @@ impl GuiApp {
         let recall = &mut self.recall;
         let recall_text = &mut self.recall_text;
         let recalls = matches!(dialog.kind, DialogKind::Run);
+        let arrows = recalls || go_to;
+        let places = &mut self.places;
+        let places_notice = &mut self.places_notice;
+        let (mut pick, mut add, mut remove, mut open_now) =
+            (None::<usize>, false, None::<usize>, false);
 
         egui::Window::new(title)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -898,7 +988,7 @@ impl GuiApp {
                             egui::EventFilter {
                                 tab: true,
                                 horizontal_arrows: false,
-                                vertical_arrows: recalls,
+                                vertical_arrows: arrows,
                                 escape: false,
                             },
                         )
@@ -910,7 +1000,7 @@ impl GuiApp {
                         )
                     });
                     // Up/Down recall earlier commands in the run line: fixed dialog keys.
-                    let (up, down) = if recalls {
+                    let (up, down) = if arrows {
                         ui.input_mut(|i| {
                             (
                                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
@@ -921,7 +1011,30 @@ impl GuiApp {
                         (false, false)
                     };
                     let mut recalled = false;
-                    if up || down {
+                    if go_to {
+                        // Ctrl+S / Cmd+S saves the field's folder; Delete forgets the pick.
+                        add |=
+                            ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+                        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+                        {
+                            remove = places.as_ref().and_then(|l| l.selected());
+                        }
+                    }
+                    if go_to && let Some(list) = places.as_mut() {
+                        // Typing over a picked path drops the pick.
+                        if list.selected_place().is_some_and(|p| p.path != dialog.text) {
+                            list.clear_selection();
+                        }
+                        if up || down {
+                            let found = if up { list.up() } else { list.down() };
+                            if let Some(place) = found {
+                                dialog.text = place.path.clone();
+                                recalled = true;
+                            }
+                            list.window(places::VISIBLE);
+                            *places_notice = None;
+                        }
+                    } else if up || down {
                         if dialog.text != *recall_text {
                             recall.reset(); // typed since the last recall
                         }
@@ -960,6 +1073,16 @@ impl GuiApp {
                     let response = output.response;
                     response.request_focus();
                     show_completions(ui, &pal, tab_view.as_ref(), &dialog.text);
+                    if go_to && let Some(list) = places.as_ref() {
+                        show_places(
+                            ui,
+                            &pal,
+                            list,
+                            recalled,
+                            places_notice.as_deref(),
+                            (&mut pick, &mut add, &mut remove, &mut open_now),
+                        );
+                    }
                     if ui.input(|i| i.key_pressed(egui::Key::Enter))
                         && (response.has_focus() || response.lost_focus())
                     {
@@ -991,6 +1114,51 @@ impl GuiApp {
                     cancel = true;
                 }
             });
+
+        // What was clicked in the shortcuts list (it borrows the session, so it is
+        // applied here).
+        if let Some(i) = pick
+            && let Some(list) = self.places.as_mut()
+        {
+            if let Some(place) = list.select(i) {
+                dialog.text = place.path.clone();
+            }
+            list.window(places::VISIBLE);
+            self.places_notice = None;
+            submit |= open_now;
+        }
+        if add {
+            self.places_notice = Some(
+                match self.session.add_shortcut(self.persist, &dialog.text) {
+                    Ok(place) => {
+                        let note = format!("saved as \"{}\"", place.label);
+                        if let Some(list) = self.places.as_mut() {
+                            list.add_custom(place);
+                            list.window(places::VISIBLE);
+                        }
+                        note
+                    }
+                    Err(err) => format!("not saved: {err}"),
+                },
+            );
+        }
+        if let Some(i) = remove
+            && let Some(list) = self.places.as_mut()
+            && list
+                .items()
+                .get(i)
+                .is_some_and(|p| p.kind == PlaceKind::Custom)
+        {
+            list.select(i);
+            if let Some(place) = list.remove_selected_custom() {
+                self.places_notice = Some(
+                    match self.session.remove_shortcut(self.persist, &place.label) {
+                        Ok(()) => format!("removed \"{}\"", place.label),
+                        Err(err) => format!("removed from the list only: {err}"),
+                    },
+                );
+            }
+        }
 
         if submit {
             self.submit_dialog(dialog);
@@ -1406,7 +1574,7 @@ impl GuiApp {
 
     fn run_action(&mut self, ctx: &egui::Context, action: Action) {
         let side = self.session.active;
-        if self.session.apply(action, 24) {
+        if self.session.apply(action, self.page_rows()) {
             self.reveal = [true; 2];
             return;
         }
@@ -1508,6 +1676,80 @@ impl GuiApp {
     }
 }
 
+/// The Go to shortcuts: five rows, then a scrollbar for the rest. A click picks
+/// (fills the field), a double click opens; ✕ forgets a custom one. Reports what
+/// was done through `out` = (picked row, add the field's folder, remove row, open now).
+fn show_places(
+    ui: &mut egui::Ui,
+    pal: &Pal,
+    list: &PlaceList,
+    follow_selection: bool,
+    notice: Option<&str>,
+    out: (&mut Option<usize>, &mut bool, &mut Option<usize>, &mut bool),
+) {
+    let (pick, add, remove, open_now) = out;
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new(format!("Shortcuts ({})", list.len()))
+            .size(11.0)
+            .color(pal.dim),
+    );
+    let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+    egui::ScrollArea::vertical()
+        .id_salt("go-places")
+        .max_height(row * places::VISIBLE as f32)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            egui::Grid::new("go-places-grid")
+                .num_columns(4)
+                .spacing([10.0, 0.0])
+                .show(ui, |ui| {
+                    for (i, place) in list.items().iter().enumerate() {
+                        let picked = list.selected() == Some(i);
+                        let custom = place.kind == PlaceKind::Custom;
+                        ui.label(
+                            egui::RichText::new(if custom { "★" } else { "" }).color(pal.accent),
+                        );
+                        let response = ui.selectable_label(picked, &place.label);
+                        if picked && follow_selection {
+                            response.scroll_to_me(None);
+                        }
+                        if response.clicked() {
+                            *pick = Some(i);
+                        }
+                        if response.double_clicked() {
+                            *pick = Some(i);
+                            *open_now = true;
+                        }
+                        ui.label(egui::RichText::new(&place.path).size(11.0).color(pal.dim));
+                        if custom {
+                            if ui
+                                .small_button("✕")
+                                .on_hover_text("Forget this shortcut")
+                                .clicked()
+                            {
+                                *remove = Some(i);
+                            }
+                        } else {
+                            ui.label("");
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+    ui.horizontal(|ui| {
+        if ui
+            .small_button("★ Save this folder as a shortcut")
+            .on_hover_text("Saves the folder written in the field (Ctrl+S)")
+            .clicked()
+        {
+            *add = true;
+        }
+        let hint = notice.unwrap_or("↑ ↓ pick · double-click opens");
+        ui.label(egui::RichText::new(hint).size(11.0).color(pal.faint));
+    });
+}
+
 /// Under a dialog's text field: the candidates of the last Tab (the cycled one
 /// highlighted), "no match", or a quiet reminder. The list only counts while
 /// the text is the one Tab produced; any edit drops it.
@@ -1563,6 +1805,11 @@ fn key_events(ctx: &egui::Context) -> Vec<KeySpec> {
             })
             .collect()
     })
+}
+
+/// A row plus the gap egui leaves between rows: what `show_rows` really advances by.
+fn row_stride(ui: &egui::Ui) -> f32 {
+    ROW_HEIGHT + ui.spacing().item_spacing.y
 }
 
 fn spec_from_egui(key: egui::Key, modifiers: egui::Modifiers) -> Option<KeySpec> {
@@ -1686,6 +1933,163 @@ mod tests {
             output = ctx.run(raw.clone(), |ctx| app.ui(ctx));
         }
         output
+    }
+
+    #[test]
+    fn the_app_has_its_own_icon_not_eguis_default() {
+        let icon = app_icon().expect("the bundled icon decodes");
+        assert_eq!((icon.width, icon.height), (512, 512));
+        assert_eq!(icon.rgba.len(), 512 * 512 * 4);
+        let opaque = icon.rgba.chunks(4).filter(|px| px[3] > 200).count();
+        assert!(opaque > 512 * 512 / 4, "a real picture, not an empty image");
+        assert_ne!(*icon, egui::IconData::default());
+    }
+
+    const STRIDE: f32 = ROW_HEIGHT + 3.0;
+
+    fn view(offset: f32) -> PaneView {
+        PaneView {
+            offset,
+            height: 600.0,
+            stride: STRIDE,
+        }
+    }
+
+    #[test]
+    fn a_visible_cursor_does_not_move_the_list() {
+        // rows 0..=24 fit in 600px at 24px each
+        for cursor in [0, 1, 12, 24] {
+            assert_eq!(
+                reveal_offset(cursor, 1000, STRIDE, view(0.0)),
+                None,
+                "{cursor}"
+            );
+        }
+        // scrolled to row 100: its neighbours stay put too
+        let off = 100.0 * STRIDE;
+        for cursor in [100, 110, 124] {
+            assert_eq!(
+                reveal_offset(cursor, 1000, STRIDE, view(off)),
+                None,
+                "{cursor}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cursor_just_off_screen_scrolls_by_a_row_of_context_not_a_jump() {
+        let below = reveal_offset(25, 1000, STRIDE, view(0.0)).unwrap();
+        assert!(below > 0.0 && below < 3.0 * STRIDE, "{below}");
+        let off = 100.0 * STRIDE;
+        let above = reveal_offset(99, 1000, STRIDE, view(off)).unwrap();
+        assert!(above < off && off - above < 3.0 * STRIDE, "{above}");
+        // and afterwards the row is inside the window
+        let top = 25.0 * STRIDE;
+        assert!(top >= below && top + ROW_HEIGHT <= below + 600.0);
+    }
+
+    #[test]
+    fn a_far_cursor_is_centred_and_the_ends_are_clamped() {
+        let centred = reveal_offset(500, 1000, STRIDE, view(0.0)).unwrap();
+        let top = 500.0 * STRIDE;
+        assert!(top > centred && top + ROW_HEIGHT < centred + 600.0);
+        assert!((top - centred - (600.0 - ROW_HEIGHT) / 2.0).abs() < 0.01);
+        // last row: cannot scroll past the end of the list
+        let last = reveal_offset(999, 1000, STRIDE, view(0.0)).unwrap();
+        assert!((last - (1000.0 * STRIDE - 600.0)).abs() < 0.01, "{last}");
+        // back to the first row
+        assert_eq!(reveal_offset(0, 1000, STRIDE, view(300.0)), Some(0.0));
+        // a short list never scrolls
+        assert_eq!(reveal_offset(5, 10, STRIDE, view(0.0)), None);
+        // before the first frame the height is unknown: still sensible
+        let unknown = PaneView::default();
+        assert_eq!(reveal_offset(3, 100, STRIDE, unknown), None);
+    }
+
+    fn many_files(count: usize) -> (tempfile::TempDir, GuiApp) {
+        let (dir, mut app) = fixture();
+        for i in 0..count {
+            fs::write(dir.path().join(format!("left/f{i:04}.txt")), "x").unwrap();
+        }
+        app.session.reload_all();
+        (dir, app)
+    }
+
+    fn cursor_is_visible(app: &GuiApp) -> bool {
+        let v = app.view[LEFT];
+        let top = app.session.panes[LEFT].cursor as f32 * v.stride;
+        v.height > 0.0 && top >= v.offset - 0.5 && top + ROW_HEIGHT <= v.offset + v.height + 0.5
+    }
+
+    #[test]
+    fn walking_down_a_long_listing_keeps_the_cursor_on_screen_without_jumps() {
+        let (_dir, mut app) = many_files(700);
+        let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
+        for _ in 0..3 {
+            frame(&ctx, &mut app);
+        }
+        assert!(app.view[LEFT].height > 100.0 && app.view[LEFT].stride > ROW_HEIGHT);
+        let mut last_offset = app.view[LEFT].offset;
+        for step in 0..650 {
+            press(&ctx, &mut app, egui::Key::ArrowDown, none);
+            assert!(
+                cursor_is_visible(&app),
+                "step {step}: cursor {} offset {:?}",
+                app.session.panes[LEFT].cursor,
+                app.view[LEFT]
+            );
+            let offset = app.view[LEFT].offset;
+            assert!(
+                offset >= last_offset && offset - last_offset < 3.0 * app.view[LEFT].stride,
+                "step {step}: the list jumped from {last_offset} to {offset}"
+            );
+            last_offset = offset;
+        }
+        // and all the way back up
+        for step in 0..650 {
+            press(&ctx, &mut app, egui::Key::ArrowUp, none);
+            assert!(cursor_is_visible(&app), "up step {step}");
+        }
+        assert_eq!(app.session.panes[LEFT].cursor, 0);
+        assert!(app.view[LEFT].offset < 1.0, "back at the top");
+    }
+
+    #[test]
+    fn a_visible_cursor_step_leaves_the_scroll_position_alone() {
+        let (_dir, mut app) = many_files(300);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&ctx, &mut app);
+        }
+        let none = egui::Modifiers::NONE;
+        for _ in 0..10 {
+            press(&ctx, &mut app, egui::Key::ArrowDown, none);
+        }
+        assert!(
+            app.view[LEFT].offset < 1.0,
+            "ten rows down is still on the first screen"
+        );
+    }
+
+    #[test]
+    fn page_keys_move_by_what_the_list_shows() {
+        let (_dir, mut app) = many_files(400);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&ctx, &mut app);
+        }
+        let rows = app.page_rows();
+        let v = app.view[LEFT];
+        assert_eq!(
+            rows,
+            (v.height / v.stride) as usize,
+            "measured from the window"
+        );
+        assert_ne!(rows, 24, "not the old fixed guess");
+        press(&ctx, &mut app, egui::Key::PageDown, egui::Modifiers::NONE);
+        assert!(cursor_is_visible(&app));
+        assert!(app.session.panes[LEFT].cursor >= rows.min(24) - 1);
     }
 
     #[test]
@@ -2119,6 +2523,107 @@ mod tests {
         }
     }
 
+    fn go_to_dialog(app: &mut GuiApp, text: &str) -> egui::Context {
+        app.dialog = Some(Dialog {
+            kind: DialogKind::GoTo,
+            text: text.into(),
+        });
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&ctx, app);
+        }
+        ctx
+    }
+
+    #[test]
+    fn go_to_shows_places_and_the_arrows_pick_one() {
+        let (dir, mut app) = fixture();
+        let right = fs::canonicalize(dir.path().join("right")).unwrap();
+        app.session
+            .config
+            .shortcuts
+            .insert("Right".into(), right.display().to_string());
+        let ctx = go_to_dialog(&mut app, "");
+        let list = app
+            .places
+            .as_ref()
+            .expect("the list is built with the dialog");
+        assert_eq!(list.items().last().unwrap().label, "Right");
+        assert_eq!(list.selected(), None);
+
+        press(&ctx, &mut app, egui::Key::ArrowUp, egui::Modifiers::NONE);
+        assert_eq!(
+            app.places.as_ref().unwrap().selected_place().unwrap().label,
+            "Right"
+        );
+        assert_eq!(dialog_text(&app), right.display().to_string());
+        assert_eq!(app.session.active, LEFT, "the arrows stay in the dialog");
+
+        // typing over the path drops the pick
+        app.dialog.as_mut().unwrap().text.push('x');
+        frame(&ctx, &mut app);
+        assert_eq!(app.places.as_ref().unwrap().selected(), None);
+
+        // closing the dialog drops the list; the next one reads the volumes again
+        app.dialog = None;
+        frame(&ctx, &mut app);
+        assert!(app.places.is_none());
+    }
+
+    #[test]
+    fn go_to_scrolls_a_long_list_and_stops_at_the_ends() {
+        let (_dir, mut app) = fixture();
+        for i in 0..12 {
+            app.session
+                .config
+                .shortcuts
+                .insert(format!("s{i:02}"), format!("/s{i}"));
+        }
+        let ctx = go_to_dialog(&mut app, "");
+        for _ in 0..30 {
+            press(&ctx, &mut app, egui::Key::ArrowDown, egui::Modifiers::NONE);
+        }
+        let list = app.places.as_ref().unwrap();
+        assert_eq!(list.selected(), Some(list.len() - 1));
+        assert!(list.view(places::VISIBLE).contains(&(list.len() - 1)));
+        assert_eq!(list.view(places::VISIBLE).len(), places::VISIBLE);
+        assert_eq!(dialog_text(&app), "/s11");
+    }
+
+    #[test]
+    fn go_to_saves_the_field_as_a_shortcut_and_delete_forgets_it() {
+        let (dir, mut app) = fixture();
+        let right = fs::canonicalize(dir.path().join("right")).unwrap();
+        let ctx = go_to_dialog(&mut app, &right.display().to_string());
+        press(&ctx, &mut app, egui::Key::S, egui::Modifiers::COMMAND);
+        assert_eq!(app.places_notice.as_deref(), Some("saved as \"right\""));
+        assert!(app.session.config.shortcuts.contains_key("right"));
+        assert_eq!(
+            app.places.as_ref().unwrap().selected_place().unwrap().label,
+            "right"
+        );
+
+        press(&ctx, &mut app, egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(app.places_notice.as_deref(), Some("removed \"right\""));
+        assert!(app.session.config.shortcuts.is_empty());
+
+        app.dialog.as_mut().unwrap().text = "/definitely/not/here".into();
+        press(&ctx, &mut app, egui::Key::S, egui::Modifiers::COMMAND);
+        assert!(
+            app.places_notice
+                .as_deref()
+                .unwrap()
+                .starts_with("not saved")
+        );
+    }
+
+    #[test]
+    fn other_dialogs_have_no_shortcuts() {
+        let (_dir, mut app, ctx) = completion_dialog(DialogKind::MkDir, "");
+        frame(&ctx, &mut app);
+        assert!(app.places.is_none());
+    }
+
     #[cfg(unix)]
     fn edit_fixture(gui_editor: &str) -> (tempfile::TempDir, GuiApp) {
         let (dir, mut app) = script_fixture();
@@ -2422,7 +2927,7 @@ mod tests {
         press(&ctx, &mut app, egui::Key::ArrowUp, none);
         assert_eq!(dialog_text(&app), "two", "restarts from the newest");
 
-        let (_dir, mut app, ctx) = completion_dialog(DialogKind::GoTo, "src");
+        let (_dir, mut app, ctx) = completion_dialog(DialogKind::MkDir, "src");
         app.session.history.push("one");
         press(&ctx, &mut app, egui::Key::ArrowUp, none);
         assert_eq!(dialog_text(&app), "src", "only the run line has history");

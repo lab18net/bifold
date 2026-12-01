@@ -143,6 +143,86 @@ impl Session {
         ))
     }
 
+    /// What the Go to dialog lists: Home, the mounted volumes (read now), and
+    /// the custom shortcuts from the config.
+    pub fn place_list(&self) -> crate::places::PlaceList {
+        crate::places::PlaceList::new(crate::places::all(
+            crate::places::volumes(),
+            &self.config.shortcuts,
+        ))
+    }
+
+    /// Save the folder `text` names as a custom shortcut. With `persist` it is
+    /// also written into `[shortcuts]` of the config file, in place; otherwise
+    /// (`--no-config`) it only lives for this session.
+    pub fn add_shortcut(&mut self, persist: bool, text: &str) -> Result<crate::places::Place> {
+        let path = if persist {
+            Some(Config::path().ok_or_else(|| Error::invalid("cannot locate a config directory"))?)
+        } else {
+            None
+        };
+        self.add_shortcut_to(path.as_deref(), text)
+    }
+
+    /// [`Session::add_shortcut`] with an explicit config file (tests use a tempdir).
+    /// The label is the folder's name (`name 2`, … when taken); a folder that
+    /// already has a shortcut gets no second one.
+    pub fn add_shortcut_to(
+        &mut self,
+        config_path: Option<&Path>,
+        text: &str,
+    ) -> Result<crate::places::Place> {
+        use crate::places::{Place, PlaceKind, collapse_home, label_for};
+        let dir = fsops::resolve_dir(text)?;
+        let path = collapse_home(&dir);
+        if let Some((label, _)) = self
+            .config
+            .shortcuts
+            .iter()
+            .find(|(_, existing)| fsops::expand_home(existing) == dir)
+        {
+            return Ok(Place {
+                label: label.clone(),
+                path,
+                kind: PlaceKind::Custom,
+            });
+        }
+        let base = label_for(&dir);
+        let mut label = base.clone();
+        let mut n = 2;
+        while self.config.shortcuts.contains_key(&label) {
+            label = format!("{base} {n}");
+            n += 1;
+        }
+        if let Some(file) = config_path {
+            Config::set_shortcut_in(file, &label, &path)?;
+        }
+        self.config.shortcuts.insert(label.clone(), path.clone());
+        Ok(Place {
+            label,
+            path,
+            kind: PlaceKind::Custom,
+        })
+    }
+
+    /// Forget a custom shortcut (see [`Session::add_shortcut`] for `persist`).
+    pub fn remove_shortcut(&mut self, persist: bool, label: &str) -> Result<()> {
+        let path = if persist {
+            Some(Config::path().ok_or_else(|| Error::invalid("cannot locate a config directory"))?)
+        } else {
+            None
+        };
+        self.remove_shortcut_to(path.as_deref(), label)
+    }
+
+    pub fn remove_shortcut_to(&mut self, config_path: Option<&Path>, label: &str) -> Result<()> {
+        if let Some(file) = config_path {
+            Config::remove_shortcut_in(file, label)?;
+        }
+        self.config.shortcuts.remove(label);
+        Ok(())
+    }
+
     /// The command line that opens the file under the cursor in an editor, to
     /// run in the active folder. `gui` picks the desktop editor (no terminal
     /// there) instead of the terminal one. Reads `$VISUAL` / `$EDITOR`.
@@ -859,6 +939,67 @@ mod tests {
             "{}",
             session.status()
         );
+    }
+
+    #[test]
+    fn shortcuts_are_added_labelled_deduplicated_and_removed() {
+        let dir = fixture();
+        let left = dir.path().join("left");
+        let other = dir.path().join("other");
+        fs::create_dir_all(other.join("left")).unwrap(); // same folder name, other place
+        let mut session = Session::new_at(&left, &dir.path().join("right"));
+        let cfg = dir.path().join("config.toml");
+        fs::write(&cfg, "# mine\ntheme = \"nord\"\n").unwrap();
+
+        let a = session
+            .add_shortcut_to(Some(&cfg), &left.display().to_string())
+            .unwrap();
+        assert_eq!(a.label, "left");
+        assert_eq!(a.kind, crate::places::PlaceKind::Custom);
+        let b = session
+            .add_shortcut_to(Some(&cfg), &other.join("left").display().to_string())
+            .unwrap();
+        assert_eq!(b.label, "left 2", "a taken label gets a number");
+        let again = session
+            .add_shortcut_to(Some(&cfg), &left.display().to_string())
+            .unwrap();
+        assert_eq!(again.label, "left", "same folder: no second shortcut");
+        assert_eq!(session.config.shortcuts.len(), 2);
+
+        let saved = Config::load_from(&cfg).unwrap();
+        assert_eq!(saved.shortcuts.len(), 2, "written to the file");
+        assert!(
+            fs::read_to_string(&cfg)
+                .unwrap()
+                .starts_with("# mine\ntheme")
+        );
+        assert!(
+            session
+                .place_list()
+                .items()
+                .iter()
+                .any(|p| p.label == "left 2")
+        );
+
+        session.remove_shortcut_to(Some(&cfg), "left").unwrap();
+        assert!(!session.config.shortcuts.contains_key("left"));
+        assert_eq!(Config::load_from(&cfg).unwrap().shortcuts.len(), 1);
+
+        let err = session
+            .add_shortcut_to(Some(&cfg), &dir.path().join("nope").display().to_string())
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn without_a_config_file_a_shortcut_only_lives_in_memory() {
+        let dir = fixture();
+        let left = dir.path().join("left");
+        let mut session = Session::new_at(&left, &dir.path().join("right"));
+        session
+            .add_shortcut_to(None, &left.display().to_string())
+            .unwrap();
+        assert_eq!(session.config.shortcuts.len(), 1);
     }
 
     #[test]

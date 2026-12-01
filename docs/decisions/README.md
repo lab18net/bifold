@@ -11,3 +11,4 @@ Every significant architecture decision is recorded in its own file named
 | [ADR-004](ADR-004-themes.md) | Themes: herdr palettes and user theme files | accepted |
 | [ADR-005](ADR-005-running-programs.md) | Running programs: Enter on an executable shows a run line | accepted |
 | [ADR-006](ADR-006-homebrew-distribution.md) | Distribution through a Homebrew tap | accepted |
+| [ADR-007](ADR-007-go-to-shortcuts.md) | Shortcuts in the Go to dialog | accepted |

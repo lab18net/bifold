@@ -173,7 +173,7 @@ pub fn pages(map: &Keymap, ctx: &HelpContext) -> Vec<HelpPage> {
         note("A name clash never overwrites: the copy becomes \"report 2.pdf\"."),
         heading("Finding things"),
         note(
-            "Filter takes plain text, or * and ? globs (*.md). Esc clears the filter and the marks.",
+            "Filter takes plain text, or * and ? globs (*.md). Esc clears the filter and the marks. g opens Go to: pick Home, a mounted volume or your own shortcut with the arrows (Ctrl+S saves the path in the field).",
         ),
         note(
             "Tab completes folders, names and programs in every input (Shift+Tab goes back). Sort key and order, and hidden files, are remembered when you quit.",

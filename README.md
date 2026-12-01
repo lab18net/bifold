@@ -99,7 +99,7 @@ cargo build --release
 | `Ctrl+N` | new file | `Ctrl+A` / `Ctrl+D` | mark all / clear marks |
 | `Ctrl+O` | show the terminal (desktop: last output) | `H` | show / hide the key-hint line |
 | `.` | hidden files | `s` / `o` | cycle sort key / flip order |
-| `/` | filter | `g` | go to path |
+| `/` | filter | `g` | go to path or shortcut |
 | `r` | refresh | `b` / `f` | back / forward |
 | `h` | help (fixed) | `t` | cycle colour theme |
 | `!` | run any command in this folder | `e` | edit the file in your editor |
@@ -151,6 +151,9 @@ show_hints = true      # the key-hint line at the bottom of the terminal UI (H t
 theme = "bifold"       # see Themes below
 run_executables = true # Enter on an executable shows a run line
 run_timeout_ms = 10000 # desktop: leave a still-running command after this long
+
+[shortcuts]            # your entries in the Go to dialog (added with Ctrl+S)
+Projects = "~/src"
 ```
 
 `--no-config` starts from defaults and writes nothing.
@@ -195,6 +198,30 @@ toggle_wrap toggle_hex`.
 
 Dialog keys (`y`/`n` in confirmations, `Esc`/`Enter`/`Tab` in prompts), `h`, and
 the tab keys inside the help screen are not configurable.
+
+### Go to and shortcuts
+
+`g` opens **Go to**: the path field (pre-filled with the current folder, Tab
+completes) and, under it, a list of shortcuts. It holds **Home**, **every mounted
+volume** (the entries of `/Volumes` on macOS, real block devices and network mounts
+from `/proc/mounts` on Linux; read each time the dialog opens, so a freshly plugged
+disk is there) and **your own shortcuts**, marked ★. Five rows show at once; a
+longer list scrolls (▲ / ▼ show what is hidden).
+
+- `↑` / `↓` pick a place: its path goes into the field, `Enter` opens it. Typing
+  drops the pick. In the desktop app a click picks and a double click opens.
+- `Ctrl+S` (desktop: also **Save this folder as a shortcut**) saves the folder in
+  the field under its own name (`name 2` if taken). Pre-fill it with the current
+  folder, or type or Tab-complete any other one.
+- `Delete` forgets the picked custom shortcut (desktop: the ✕ button). Home and
+  volumes cannot be removed.
+
+Shortcuts live in a `[shortcuts]` table in `config.toml`, `label = "path"` (`~`
+works), so you can also write them by hand; they are listed alphabetically after
+the volumes. The app adds or removes just that one entry, in place: comments and
+everything else stay as you wrote them, and a file that does not parse is left
+alone with an error in the dialog. With `--no-config` a shortcut lasts for the
+session only. These keys are dialog keys, like `Tab`, not entries in `[keys]`.
 
 ### Tab completion in inputs
 
@@ -381,7 +408,7 @@ Naming candidates and their collision checks: [docs/naming.md](docs/naming.md).
 ## Tests
 
 ```bash
-cargo test --workspace      # 243 tests: core behaviour, themes, help, command runner, previewer subprocess, TUI keys + rendered colours, headless egui
+cargo test --workspace      # 274 tests: core behaviour, themes, help, command runner, previewer subprocess, TUI keys + rendered colours, headless egui
 cargo clippy --workspace --all-targets
 cargo fmt --all -- --check
 ```

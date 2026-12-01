@@ -7,8 +7,24 @@ All notable changes to Bifold are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Desktop: the file list jumped around when walking through a long listing with the
+  keyboard, and the cursor could leave the screen after about 200 entries. The list
+  scrolled to a fixed spot on every key press and used the wrong row height. It now
+  scrolls only when the cursor leaves the window, by one row of context (or centres
+  it after a long jump), and PageUp/PageDown move by what the window actually shows.
+- The desktop app showed egui's black "e" icon in Cmd+Tab and the Dock instead of the
+  Bifold icon: eframe applies its own default icon at run time over the bundle's, so
+  the app now passes its icon explicitly (`crates/gui/assets/icon.png`).
+
 ### Added
 
+- The Go to dialog (`g`) has a shortcuts list: Home, every mounted volume, and your own
+  folders from a new `[shortcuts]` table. Five rows show and a longer list scrolls;
+  Up/Down pick, Ctrl+S saves the folder in the field as a shortcut, Delete forgets it
+  (desktop: click, double-click, ✕ and a save button). Shortcuts are written into the
+  config in place, one entry at a time.
 - `e` (action `edit`, **Edit** button on the desktop) opens the file under the cursor in
   your editor. Terminal UI: the `editor` setting, `$VISUAL`, `$EDITOR`, then `vi`, on
   the real terminal; desktop: new `gui_editor` setting, else the system's text editor.

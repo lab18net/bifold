@@ -68,7 +68,7 @@ scripts/release.sh X.Y.Z --dry-run           # then without --dry-run / with --p
    mention (a test fails if an action is unbound by default). Exactly three
    things are fixed and handled outside the keymap: `h` (help, `help::is_help_key`),
    dialog keys (y/n, Enter, Esc, Tab for completion, Up/Down for command history in
-   the run line) and tab keys inside the
+   the run line, Up/Down/Ctrl+S/Delete for the shortcuts in the Go to dialog) and tab keys inside the
    help screen. Help
    content lives in `core::help` and is generated from the live keymap — add
    notes there once, never in a UI crate.
@@ -92,7 +92,9 @@ scripts/release.sh X.Y.Z --dry-run           # then without --dry-run / with --p
    `Config::save_view_changes_to`, which edits in place with `toml_edit` and
    writes only settings in `ViewSettings` that changed since the session
    started. A new setting the app itself changes at runtime must be added to
-   `ViewSettings`; a file that does not parse must never be overwritten. Tests must
+   `ViewSettings`; a file that does not parse must never be overwritten. The one
+other thing the app writes is `[shortcuts]`, entry by entry and in place
+(`Config::set_shortcut_in` / `remove_shortcut_in`), only when `persist` is on. Tests must
 never reach the real file either: `App::persist` / `GuiApp::persist` default to
 `false` and only `main`/`run` turn them on, and a test that needs to save uses
 `save_config_to` with a tempdir path.

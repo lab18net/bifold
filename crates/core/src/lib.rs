@@ -16,6 +16,7 @@ pub mod history;
 pub mod job;
 pub mod keys;
 pub mod pane;
+pub mod places;
 pub mod preview;
 pub mod runcmd;
 pub mod session;

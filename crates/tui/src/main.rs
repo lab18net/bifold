@@ -47,7 +47,7 @@ KEYS (defaults — rebind in [keys] / [viewer_keys] of ~/.config/bifold/config.t
     F6 move                  F7 new folder  F8 delete
     Ctrl+A mark all          Ctrl+D clear marks
     . hidden files           s sort key     o sort order
-    / filter                 g go to path   r refresh     h / ? help (h is fixed)   q quit
+    / filter                 g go to (volumes, shortcuts)   r refresh     h / ? help (h is fixed)   q quit
     t cycle colour theme     Ctrl+O show the terminal
     ! run any command in the current folder
     H show / hide the key-hint line (or show_hints = false in the config)

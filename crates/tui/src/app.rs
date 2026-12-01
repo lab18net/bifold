@@ -8,6 +8,7 @@ use bifold_core::fsops::{self, DeleteMode};
 use bifold_core::help;
 use bifold_core::history::Recall;
 use bifold_core::keys::{Action, Key, KeySpec, ViewerAction};
+use bifold_core::places::{self, PlaceKind, PlaceList};
 use bifold_core::preview::{Preview, PreviewKind};
 use bifold_core::session::Session;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -69,6 +70,20 @@ pub struct Prompt {
     pub tab: Tab,
     /// Up/Down through earlier commands (the run line only).
     pub recall: Recall,
+    /// The shortcuts list under the Go to field (Go to only).
+    pub places: Option<PlaceList>,
+    /// A line for the dialog's footer: what Ctrl+S / Delete just did.
+    pub notice: Option<String>,
+}
+
+impl Prompt {
+    /// The text was edited by hand: no shortcut is picked and the footer note is stale.
+    fn forget_pick(&mut self) {
+        if let Some(list) = self.places.as_mut() {
+            list.clear_selection();
+        }
+        self.notice = None;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -242,8 +257,70 @@ impl App {
                 if let Some(text) = result.text.clone() {
                     prompt.value = text;
                     prompt.recall.reset();
+                    prompt.forget_pick();
                 }
                 prompt.tab = result;
+                Mode::Prompt(prompt)
+            }
+            // Go to: Up/Down pick a shortcut, Ctrl+S saves the path in the field as
+            // one, Delete forgets the selected custom one. Dialog keys, fixed.
+            KeyCode::Up | KeyCode::Down if prompt.places.is_some() => {
+                if let Some(list) = prompt.places.as_mut() {
+                    let picked = if key.code == KeyCode::Up {
+                        list.up()
+                    } else {
+                        list.down()
+                    };
+                    if let Some(place) = picked {
+                        prompt.value = place.path.clone();
+                    }
+                    list.window(places::VISIBLE);
+                }
+                prompt.tab = Tab::default();
+                prompt.notice = None;
+                Mode::Prompt(prompt)
+            }
+            KeyCode::Char('s') if ctrl && prompt.places.is_some() => {
+                prompt.notice = Some(
+                    match self.session.add_shortcut(self.persist, &prompt.value) {
+                        Ok(place) => {
+                            let note = format!("saved as \"{}\"", place.label);
+                            if let Some(list) = prompt.places.as_mut() {
+                                list.add_custom(place);
+                                list.window(places::VISIBLE);
+                            }
+                            note
+                        }
+                        Err(err) => format!("not saved: {err}"),
+                    },
+                );
+                Mode::Prompt(prompt)
+            }
+            KeyCode::Delete if prompt.places.is_some() => {
+                let selected_kind = prompt
+                    .places
+                    .as_ref()
+                    .and_then(|l| l.selected_place())
+                    .map(|p| p.kind);
+                prompt.notice = Some(match selected_kind {
+                    Some(PlaceKind::Custom) => {
+                        let removed = prompt
+                            .places
+                            .as_mut()
+                            .and_then(PlaceList::remove_selected_custom);
+                        match removed {
+                            Some(place) => {
+                                match self.session.remove_shortcut(self.persist, &place.label) {
+                                    Ok(()) => format!("removed \"{}\"", place.label),
+                                    Err(err) => format!("removed from the list only: {err}"),
+                                }
+                            }
+                            None => String::new(),
+                        }
+                    }
+                    Some(_) => "only your own shortcuts can be removed".to_string(),
+                    None => "pick one of your shortcuts first (↑↓)".to_string(),
+                });
                 Mode::Prompt(prompt)
             }
             // Up/Down recall earlier commands in the run line: dialog keys, fixed.
@@ -263,18 +340,21 @@ impl App {
             KeyCode::Backspace => {
                 prompt.value.pop();
                 prompt.recall.reset();
+                prompt.forget_pick();
                 prompt.tab = Tab::default();
                 Mode::Prompt(prompt)
             }
             KeyCode::Char('u') if ctrl => {
                 prompt.value.clear();
                 prompt.recall.reset();
+                prompt.forget_pick();
                 prompt.tab = Tab::default();
                 Mode::Prompt(prompt)
             }
             KeyCode::Char(ch) if !ctrl => {
                 prompt.value.push(ch);
                 prompt.recall.reset();
+                prompt.forget_pick();
                 prompt.tab = Tab::default();
                 Mode::Prompt(prompt)
             }
@@ -423,6 +503,8 @@ impl App {
             completer: Completer::default(),
             tab: Tab::default(),
             recall: Recall::default(),
+            places: (kind == PromptKind::GoTo).then(|| self.session.place_list()),
+            notice: None,
         })
     }
 
@@ -975,6 +1057,131 @@ mod tests {
         let (command, cwd) = app.pending_run.take().expect("queued for the event loop");
         assert_eq!(command, "./run.sh --fast");
         assert_eq!(cwd, fs::canonicalize(dir.path().join("left")).unwrap());
+    }
+
+    fn picked(app: &App) -> Option<String> {
+        match &app.mode {
+            Mode::Prompt(p) => p
+                .places
+                .as_ref()
+                .and_then(|l| l.selected_place())
+                .map(|pl| pl.label.clone()),
+            other => panic!("expected a prompt, got {other:?}"),
+        }
+    }
+
+    fn notice(app: &App) -> String {
+        match &app.mode {
+            Mode::Prompt(p) => p.notice.clone().unwrap_or_default(),
+            other => panic!("expected a prompt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn go_to_lists_home_volumes_and_custom_shortcuts_and_picks_with_the_arrows() {
+        let (dir, mut app) = fixture();
+        let right = fs::canonicalize(dir.path().join("right")).unwrap();
+        app.session
+            .config
+            .shortcuts
+            .insert("Right".into(), right.display().to_string());
+        app.on_key(key(KeyCode::Char('g')));
+        let Mode::Prompt(prompt) = &app.mode else {
+            panic!("go to prompt")
+        };
+        let list = prompt.places.as_ref().expect("the shortcuts list");
+        assert_eq!(list.items().last().unwrap().label, "Right");
+        if bifold_core::fsops::home_dir().is_some() {
+            assert_eq!(list.items()[0].label, "Home", "Home is always there");
+        }
+        assert_eq!(list.selected(), None, "nothing picked: the field rules");
+
+        app.on_key(key(KeyCode::Up)); // from nothing: the last
+        assert_eq!(picked(&app).as_deref(), Some("Right"));
+        assert_eq!(prompt_value(&app), right.display().to_string());
+        app.on_key(key(KeyCode::Char('x'))); // typing drops the pick
+        assert_eq!(picked(&app), None);
+        app.on_key(key(KeyCode::Backspace));
+        app.on_key(key(KeyCode::Up));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.session.pane().path,
+            right,
+            "Enter opens the picked place"
+        );
+    }
+
+    #[test]
+    fn other_prompts_have_no_shortcuts_list() {
+        let (_dir, mut app) = fixture();
+        app.on_key(key(KeyCode::Char('/')));
+        let Mode::Prompt(prompt) = &app.mode else {
+            panic!("filter prompt")
+        };
+        assert!(prompt.places.is_none());
+    }
+
+    #[test]
+    fn a_long_list_scrolls_and_keeps_the_pick_in_view() {
+        let (_dir, mut app) = fixture();
+        for i in 0..12 {
+            app.session
+                .config
+                .shortcuts
+                .insert(format!("s{i:02}"), format!("/s{i}"));
+        }
+        app.on_key(key(KeyCode::Char('g')));
+        for _ in 0..200 {
+            app.on_key(key(KeyCode::Down));
+        }
+        let Mode::Prompt(prompt) = &app.mode else {
+            panic!()
+        };
+        let list = prompt.places.as_ref().unwrap();
+        assert_eq!(list.selected(), Some(list.len() - 1), "stops at the end");
+        let view = list.view(bifold_core::places::VISIBLE);
+        assert_eq!(view.len(), bifold_core::places::VISIBLE);
+        assert!(view.contains(&(list.len() - 1)), "{view:?}");
+    }
+
+    #[test]
+    fn ctrl_s_saves_the_path_in_the_field_and_delete_removes_it_again() {
+        let (dir, mut app) = fixture();
+        let right = fs::canonicalize(dir.path().join("right")).unwrap();
+        app.on_key(key(KeyCode::Char('g')));
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in right.display().to_string().chars() {
+            app.on_key(key(KeyCode::Char(ch)));
+        }
+        app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(notice(&app), "saved as \"right\"");
+        assert_eq!(picked(&app).as_deref(), Some("right"));
+        assert_eq!(
+            app.session.config.shortcuts["right"],
+            bifold_core::places::collapse_home(&right),
+            "kept for the session; `persist` is off, so no file was written"
+        );
+
+        app.on_key(key(KeyCode::Delete));
+        assert_eq!(notice(&app), "removed \"right\"");
+        assert!(app.session.config.shortcuts.is_empty());
+
+        // a bad path is reported, not saved
+        app.on_key(key(KeyCode::Char('Z')));
+        app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(notice(&app).starts_with("not saved"), "{}", notice(&app));
+        assert!(app.session.config.shortcuts.is_empty());
+    }
+
+    #[test]
+    fn only_custom_shortcuts_can_be_deleted_from_the_list() {
+        let (_dir, mut app) = fixture();
+        app.on_key(key(KeyCode::Char('g')));
+        app.on_key(key(KeyCode::Delete));
+        assert!(notice(&app).contains("pick"), "{}", notice(&app));
+        app.on_key(key(KeyCode::Down)); // the first place is Home or a volume
+        app.on_key(key(KeyCode::Delete));
+        assert!(notice(&app).contains("only your own"), "{}", notice(&app));
     }
 
     #[cfg(unix)]

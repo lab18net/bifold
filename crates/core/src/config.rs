@@ -79,6 +79,9 @@ pub struct Config {
     pub viewer_keys: BTreeMap<String, String>,
     /// Per-token colour overrides applied on top of the selected theme.
     pub theme_custom: BTreeMap<String, String>,
+    /// Your own entries in the Go to dialog: `label = "~/path"`. Added from the
+    /// dialog (Ctrl+S) or by hand.
+    pub shortcuts: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -107,6 +110,7 @@ impl Default for Config {
             keys: BTreeMap::new(),
             viewer_keys: BTreeMap::new(),
             theme_custom: BTreeMap::new(),
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -239,15 +243,51 @@ impl Config {
 
         let updated = doc.to_string();
         if updated != text {
-            // Temp file + rename: a crash never leaves a half-written config.
-            let tmp = target.with_extension("toml.tmp");
-            fs::write(&tmp, &updated).map_err(|e| Error::io(&tmp, e))?;
-            if let Ok(meta) = fs::metadata(&target) {
-                let _ = fs::set_permissions(&tmp, meta.permissions());
-            }
-            fs::rename(&tmp, &target).map_err(|e| Error::io(&target, e))?;
+            write_atomic(&target, &updated)?;
         }
         Ok(target)
+    }
+
+    /// Add (or change) one entry of `[shortcuts]` in the file, in place: nothing
+    /// else in it is touched. Without a file yet a complete default one is created.
+    /// A file that does not parse, or a `shortcuts` that is not a table, is left
+    /// alone and an error is returned.
+    pub fn set_shortcut_in(path: &Path, label: &str, target: &str) -> Result<PathBuf> {
+        use toml_edit::{Item, Table, value};
+
+        if !path.exists() {
+            let mut config = Config::default();
+            config
+                .shortcuts
+                .insert(label.to_string(), target.to_string());
+            return config.save_to(path);
+        }
+        edit_in_place(path, |doc| {
+            let item = doc.entry("shortcuts").or_insert(Item::Table(Table::new()));
+            let table = item.as_table_like_mut().ok_or_else(|| {
+                Error::invalid("`shortcuts` in the config is not a table — left as it is")
+            })?;
+            table.insert(label, value(target));
+            Ok(())
+        })
+    }
+
+    /// Remove one entry of `[shortcuts]` from the file, in place. A missing file
+    /// or entry is not an error.
+    pub fn remove_shortcut_in(path: &Path, label: &str) -> Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        edit_in_place(path, |doc| {
+            if let Some(table) = doc
+                .get_mut("shortcuts")
+                .and_then(toml_edit::Item::as_table_like_mut)
+            {
+                table.remove(label);
+            }
+            Ok(())
+        })
+        .map(|_| ())
     }
 
     /// Default bindings with this config's overrides applied, plus any problems found.
@@ -287,6 +327,38 @@ impl Config {
         self.left = left.display().to_string();
         self.right = right.display().to_string();
     }
+}
+
+/// Parse the file with `toml_edit`, let `change` edit the document, and write it
+/// back in place (through a symlink, atomically) only when something changed.
+fn edit_in_place(
+    path: &Path,
+    change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+) -> Result<PathBuf> {
+    let target = fs::canonicalize(path).map_err(|e| Error::io(path, e))?;
+    let text = fs::read_to_string(&target).map_err(|e| Error::io(&target, e))?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| {
+        Error::invalid(format!(
+            "{}: {e} — not saving, the file is left as it is",
+            target.display()
+        ))
+    })?;
+    change(&mut doc)?;
+    let updated = doc.to_string();
+    if updated != text {
+        write_atomic(&target, &updated)?;
+    }
+    Ok(target)
+}
+
+/// Temp file + rename: a crash never leaves a half-written config.
+fn write_atomic(target: &Path, text: &str) -> Result<()> {
+    let tmp = target.with_extension("toml.tmp");
+    fs::write(&tmp, text).map_err(|e| Error::io(&tmp, e))?;
+    if let Ok(meta) = fs::metadata(target) {
+        let _ = fs::set_permissions(&tmp, meta.permissions());
+    }
+    fs::rename(&tmp, target).map_err(|e| Error::io(target, e))
 }
 
 #[cfg(test)]
@@ -429,6 +501,65 @@ previewer = "~/bin/preview.sh"
 [theme_custom]
 accent = "#ff8800"
 "##;
+
+    #[test]
+    fn a_shortcut_is_added_in_place_and_everything_else_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, HAND_WRITTEN).unwrap();
+        Config::set_shortcut_in(&path, "Projects", "~/src").unwrap();
+        Config::set_shortcut_in(&path, "My Disk", "/Volumes/My Disk").unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        for kept in [
+            "# My Bifold config — do not lose this comment",
+            "mystery_setting = 42  # unknown to this version",
+            "\"ctrl+n\" = \"mkdir\"   # muscle memory",
+            "accent = \"#ff8800\"",
+        ] {
+            assert!(text.contains(kept), "lost {kept:?}:\n{text}");
+        }
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.shortcuts["Projects"], "~/src");
+        assert_eq!(loaded.shortcuts["My Disk"], "/Volumes/My Disk");
+
+        Config::remove_shortcut_in(&path, "Projects").unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        assert!(!loaded.shortcuts.contains_key("Projects"));
+        assert!(loaded.shortcuts.contains_key("My Disk"));
+        assert!(fs::read_to_string(&path).unwrap().contains("# my bindings"));
+        Config::remove_shortcut_in(&path, "never there").unwrap();
+        Config::remove_shortcut_in(&dir.path().join("missing.toml"), "x").unwrap();
+    }
+
+    #[test]
+    fn shortcuts_work_with_an_inline_table_and_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "shortcuts = { a = \"/a\" }\n").unwrap();
+        Config::set_shortcut_in(&path, "b", "/b").unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.shortcuts.len(), 2);
+
+        let fresh = dir.path().join("sub/new.toml");
+        Config::set_shortcut_in(&fresh, "x", "/x").unwrap();
+        assert_eq!(Config::load_from(&fresh).unwrap().shortcuts["x"], "/x");
+    }
+
+    #[test]
+    fn a_broken_file_or_a_non_table_shortcuts_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in [
+            ("bad.toml", "sort = = \"name\"\n[keys\n"),
+            ("odd.toml", "shortcuts = 3\n"),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, content).unwrap();
+            let err = Config::set_shortcut_in(&path, "a", "/a").unwrap_err();
+            assert!(err.to_string().contains("left as it is"), "{err}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        }
+    }
 
     #[test]
     fn saving_edits_in_place_and_keeps_everything_else() {

@@ -5,6 +5,7 @@ use bifold_core::format::{ellipsis_left, ellipsis_right, human_size, short_time}
 use bifold_core::help::{HelpLine, HelpPage};
 use bifold_core::job::Phase;
 use bifold_core::keys::{Action, Keymap, ViewerAction};
+use bifold_core::places;
 use bifold_core::session::LEFT;
 use bifold_core::style::{Color as CoreColor, StyledLine};
 use bifold_core::theme::Theme;
@@ -325,7 +326,22 @@ fn draw_footer(frame: &mut Frame, app: &App, pal: &Pal, area: Rect) {
 }
 
 fn draw_prompt(frame: &mut Frame, pal: &Pal, prompt: &Prompt, area: Rect) {
-    let pop = centered(area, 76, 4);
+    // Go to: the shortcuts list goes under the field and the completion line,
+    // `VISIBLE` rows plus a footer; small terminals get fewer rows.
+    let list_rows = prompt.places.as_ref().map_or(0, |list| {
+        let want = list.len().clamp(1, places::VISIBLE);
+        want.min((area.height as usize).saturating_sub(7))
+    });
+    let height = if prompt.places.is_some() {
+        4 + if list_rows > 0 {
+            list_rows as u16 + 1
+        } else {
+            0
+        }
+    } else {
+        4
+    };
+    let pop = centered(area, 76, height);
     clear(frame, pal, pop);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -360,6 +376,96 @@ fn draw_prompt(frame: &mut Frame, pal: &Pal, prompt: &Prompt, area: Rect) {
             row,
         );
     }
+    if let Some(list) = &prompt.places
+        && list_rows > 0
+        && inner.height as usize > 2 + list_rows
+    {
+        draw_places(frame, pal, prompt, list, list_rows, inner);
+    }
+}
+
+/// The shortcuts under the Go to field: `list_rows` rows, scrolled to keep the
+/// pick in view (▲ / ▼ when more is hidden), then a footer with the keys or the
+/// last thing Ctrl+S / Delete did.
+fn draw_places(
+    frame: &mut Frame,
+    pal: &Pal,
+    prompt: &Prompt,
+    list: &places::PlaceList,
+    list_rows: usize,
+    inner: Rect,
+) {
+    let width = inner.width as usize;
+    let range = list.view(list_rows);
+    let label_w = (width / 3).clamp(8, 22);
+    for (offset, index) in range.clone().enumerate() {
+        let place = &list.items()[index];
+        let picked = list.selected() == Some(index);
+        let more_up = offset == 0 && range.start > 0;
+        let more_down = offset + 1 == range.len() && range.end < list.len();
+        let arrow = match (more_up, more_down) {
+            (true, _) => "▲",
+            (_, true) => "▼",
+            _ => " ",
+        };
+        let marker = match place.kind {
+            places::PlaceKind::Custom => "★",
+            _ => " ",
+        };
+        let path_w = width.saturating_sub(label_w + 5);
+        let text = format!(
+            "{}{} {} {}",
+            if picked { "›" } else { " " },
+            marker,
+            pad_right(&place.label, label_w),
+            ellipsis_right(&place.path, path_w),
+        );
+        let style = if picked {
+            Style::new().fg(pal.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(pal.text)
+        };
+        let row = Rect {
+            y: inner.y + 2 + offset as u16,
+            height: 1,
+            ..inner
+        };
+        let used = text.chars().count();
+        let pad = width.saturating_sub(used + 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(text, style),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(arrow, Style::new().fg(pal.faint)),
+            ])),
+            row,
+        );
+    }
+    let footer = Rect {
+        y: inner.y + 2 + list_rows as u16,
+        height: 1,
+        ..inner
+    };
+    let line = match &prompt.notice {
+        Some(note) => Line::from(Span::styled(note.clone(), Style::new().fg(pal.warn))),
+        None => {
+            let count = match list.selected() {
+                Some(i) => format!("{}/{}  ", i + 1, list.len()),
+                None => format!("{}  ", list.len()),
+            };
+            Line::from(vec![
+                Span::styled(count, Style::new().fg(pal.dim)),
+                Span::styled(
+                    ellipsis_right(
+                        "↑↓ pick  Ctrl+S save as shortcut  Del remove",
+                        width.saturating_sub(8),
+                    ),
+                    Style::new().fg(pal.faint),
+                ),
+            ])
+        }
+    };
+    frame.render_widget(Paragraph::new(line), footer);
 }
 
 /// The second prompt row: the candidates from the last Tab (the one just
@@ -950,6 +1056,46 @@ mod tests {
         // First content row, first cell: the offset column is the theme's overlay1.
         assert_eq!(buf[(1, 1)].fg, Color::Rgb(100, 110, 130));
         assert_eq!(buf[(1, 1)].bg, Color::Rgb(46, 52, 64));
+    }
+
+    #[test]
+    fn go_to_draws_the_shortcuts_list_and_scrolls_it() {
+        use crossterm::event::KeyCode;
+        let (_dir, mut app) = fixture();
+        for i in 0..9 {
+            app.session
+                .config
+                .shortcuts
+                .insert(format!("spot{i}"), format!("/spot{i}"));
+        }
+        app.on_key(key(KeyCode::Char('g')));
+        let screen = render(&mut app, 100, 24);
+        assert!(screen.contains("Go to"), "{screen}");
+        assert!(screen.contains("spot0") && screen.contains("★"), "{screen}");
+        assert!(screen.contains("▼"), "more below: {screen}");
+        assert!(screen.contains("Ctrl+S save as shortcut"), "{screen}");
+        let shown = |s: &str| (0..9).filter(|i| s.contains(&format!("spot{i}"))).count();
+        assert!(shown(&screen) <= 5, "at most five rows: {screen}");
+
+        for _ in 0..40 {
+            app.on_key(key(KeyCode::Down));
+        }
+        let end = render(&mut app, 100, 24);
+        assert!(end.contains("spot8") && !end.contains("spot0 "), "{end}");
+        assert!(end.contains("▲") && end.contains("›★ spot8"), "{end}");
+        assert!(shown(&end) <= 5, "{end}");
+    }
+
+    #[test]
+    fn go_to_survives_tiny_terminals() {
+        use crossterm::event::KeyCode;
+        let (_dir, mut app) = fixture();
+        app.session.config.shortcuts.insert("x".into(), "/x".into());
+        app.on_key(key(KeyCode::Char('g')));
+        app.on_key(key(KeyCode::Down));
+        for (w, h) in [(12, 4), (20, 6), (30, 8), (40, 10), (76, 12), (200, 60)] {
+            assert!(!render(&mut app, w, h).is_empty(), "{w}x{h}");
+        }
     }
 
     #[cfg(unix)]
