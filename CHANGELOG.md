@@ -7,6 +7,8 @@ All notable changes to Bifold are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
 ### Added
 
 - Every input line in the terminal UI is editable, not just append-at-the-end:
@@ -114,6 +116,7 @@ First public release.
   does not parse is never overwritten.
 - Man pages `bifold(1)` and `bifold-gui(1)`; Homebrew formulae for a tap.
 
-[Unreleased]: https://github.com/lab18net/bifold/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/lab18net/bifold/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/lab18net/bifold/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/lab18net/bifold/compare/v0.1.0...v0.1.8
 [0.1.0]: https://github.com/lab18net/bifold/releases/tag/v0.1.0
