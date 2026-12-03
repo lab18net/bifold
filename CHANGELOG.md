@@ -7,6 +7,17 @@ All notable changes to Bifold are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Every input line in the terminal UI is editable, not just append-at-the-end:
+  `←`/`→` move the edit point (the terminal's own blinking cursor, also shown
+  mid-line), `Home`/`End` and `Ctrl+A`/`E` jump to its ends, `Backspace` and
+  `Delete` remove before and at it, `Ctrl+U` clears the line. A long line scrolls
+  to keep the edit point visible, and multibyte characters (Russian, Polish) move
+  whole. Works in every prompt: copy/move, rename, new folder/file, go to, run
+  line and filter. In Go to, `Delete` keeps its meaning of forgetting a shortcut;
+  the desktop inputs already had full editing.
+
 ### Fixed
 
 - Desktop: the file list jumped around when walking through a long listing with the

@@ -107,6 +107,9 @@ cargo build --release
 
 Esc closes dialogs, clears the filter and the selection. Prompts accept
 `~/…` paths; copy and move are pre-filled with the other pane's directory.
+Every input line is editable: `←`/`→` move the edit point, `Home`/`End`
+(`Ctrl+A`/`E`) jump to its ends, `Backspace` and `Delete` remove before and at
+it, `Ctrl+U` clears the line.
 
 These are the defaults. `bifold --dump-keys` prints the live bindings as TOML
 you can paste into your config.

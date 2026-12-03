@@ -10,7 +10,7 @@ use bifold_core::session::LEFT;
 use bifold_core::style::{Color as CoreColor, StyledLine};
 use bifold_core::theme::Theme;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Gauge, Paragraph, Wrap};
@@ -382,6 +382,33 @@ fn draw_footer(frame: &mut Frame, app: &App, pal: &Pal, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+/// The part of an input line that fits `room` cells, and where the edit point
+/// sits in it. The line scrolls like every editor: the tail shows while the
+/// edit point is in it, otherwise the view moves to keep the edit point
+/// visible, with `…` for the hidden head and tail.
+fn prompt_view(value: &str, cursor: usize, room: usize) -> (String, usize) {
+    let total = value.chars().count();
+    let at = value[..cursor].chars().count();
+    if total <= room {
+        return (value.to_string(), at);
+    }
+    let start = if at >= total - room {
+        total - room
+    } else {
+        at.saturating_sub(1)
+    };
+    let mut view: String = value.chars().skip(start).take(room).collect();
+    if start > 0 {
+        let tail: String = view.chars().skip(1).collect();
+        view = format!("…{tail}");
+    }
+    if start + room < total {
+        let head: String = view.chars().take(room - 1).collect();
+        view = format!("{head}…");
+    }
+    (view, at - start)
+}
+
 fn draw_prompt(frame: &mut Frame, pal: &Pal, prompt: &Prompt, area: Rect) {
     // Go to: the shortcuts list goes under the field and the completion line,
     // `VISIBLE` rows plus a footer; small terminals get fewer rows.
@@ -413,15 +440,19 @@ fn draw_prompt(frame: &mut Frame, pal: &Pal, prompt: &Prompt, area: Rect) {
 
     let label = format!("{}: ", prompt.kind.label());
     let room = (inner.width as usize).saturating_sub(label.chars().count() + 1);
+    let (view, at) = prompt_view(&prompt.value, prompt.cursor, room);
     let line = Line::from(vec![
         Span::styled(label, Style::new().fg(pal.dim)),
-        Span::styled(
-            ellipsis_left(&prompt.value, room),
-            Style::new().fg(pal.text),
-        ),
-        Span::styled("▏", Style::new().fg(pal.accent)),
+        Span::styled(view, Style::new().fg(pal.text)),
     ]);
     frame.render_widget(Paragraph::new(line), inner);
+    // The terminal's own cursor at the edit point; `draw` hides it while no
+    // prompt is open, so the panes stay as they were.
+    let label_w = prompt.kind.label().chars().count() as u16 + 2;
+    frame.set_cursor_position(Position {
+        x: inner.x + label_w + at as u16,
+        y: inner.y,
+    });
     if inner.height > 1 {
         let row = Rect {
             y: inner.y + 1,
@@ -1171,11 +1202,25 @@ mod tests {
         app.on_key(key(KeyCode::Char('g')));
         let screen = render(&mut app, 100, 24);
         assert!(screen.contains("Go to"), "{screen}");
-        assert!(screen.contains("spot0") && screen.contains("★"), "{screen}");
         assert!(screen.contains("▼"), "more below: {screen}");
         assert!(screen.contains("Ctrl+S save as shortcut"), "{screen}");
         let shown = |s: &str| (0..9).filter(|i| s.contains(&format!("spot{i}"))).count();
         assert!(shown(&screen) <= 5, "at most five rows: {screen}");
+
+        // However many volumes this machine has mounted, the customs sit below
+        // them: walk down until the first one shows.
+        let mut screen = screen;
+        for _ in 0..40 {
+            if screen.contains("spot0") {
+                break;
+            }
+            app.on_key(key(KeyCode::Down));
+            screen = render(&mut app, 100, 24);
+        }
+        assert!(
+            screen.contains("spot0") && screen.contains("★"),
+            "the customs are reachable: {screen}"
+        );
 
         for _ in 0..40 {
             app.on_key(key(KeyCode::Down));
@@ -1219,6 +1264,84 @@ mod tests {
         let screen = render(&mut app, 100, 20);
         assert!(screen.contains("Run in"), "{screen}");
         assert!(screen.contains("$: ./go.sh"), "{screen}");
+    }
+
+    #[test]
+    fn the_input_line_scrolls_to_keep_the_edit_point_visible() {
+        let (view, at) = super::prompt_view("abcdefghij", 10, 4);
+        assert_eq!(view, "…hij");
+        assert_eq!(at, 4, "the edit point sits after the last character");
+
+        // The edit point in the hidden head pulls the view back to it.
+        let (view, at) = super::prompt_view("abcdefghij", 0, 4);
+        assert_eq!(view, "abc…");
+        assert_eq!(at, 0);
+        let (view, at) = super::prompt_view("abcdefghij", 4, 4);
+        assert_eq!(view, "…ef…");
+        assert_eq!(at, 1, "the edit point stays on a real character");
+
+        // A line that fits shows whole, with the edit point where it is.
+        let (view, at) = super::prompt_view("abc", 2, 10);
+        assert_eq!((view.as_str(), at), ("abc", 2));
+
+        // Characters, not bytes: Cyrillic moves as one.
+        let (view, at) = super::prompt_view("привет мир", "привет ".len(), 10);
+        assert_eq!(at, 7);
+        assert_eq!(view, "привет мир");
+    }
+
+    #[test]
+    fn the_terminal_cursor_marks_the_edit_point_and_follows_it() {
+        let (_dir, mut app) = fixture();
+        press(&mut app, '!');
+        for ch in "abc".chars() {
+            press(&mut app, ch);
+        }
+        let (screen, cursor) = render_with_cursor(&mut app, 60, 12);
+        assert!(screen.contains("$: abc"), "{screen}");
+        let (x_end, y) = cursor.expect("the prompt shows a cursor");
+        assert_eq!(y, first_row(&screen, "$: abc"));
+
+        // One character left, and the cursor follows the edit point.
+        app.on_key(key(crossterm::event::KeyCode::Left));
+        let (screen, cursor) = render_with_cursor(&mut app, 60, 12);
+        assert!(screen.contains("$: abc"), "{screen}");
+        let (x_left, y_left) = cursor.expect("still showing");
+        assert_eq!(y_left, y);
+        assert_eq!(x_left, x_end - 1);
+
+        // No prompt, no cursor: the panes never show one.
+        app.on_key(key(crossterm::event::KeyCode::Esc));
+        let (_, cursor) = render_with_cursor(&mut app, 60, 12);
+        assert!(cursor.is_none(), "{cursor:?}");
+    }
+
+    fn render_with_cursor(app: &mut App, width: u16, height: u16) -> (String, Option<(u16, u16)>) {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| super::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        let cursor = terminal
+            .backend()
+            .cursor_visible()
+            .then(|| terminal.backend().cursor_position())
+            .map(|p| (p.x, p.y));
+        (out, cursor)
+    }
+
+    /// The row the prompt input is drawn on.
+    fn first_row(screen: &str, marker: &str) -> u16 {
+        screen
+            .lines()
+            .position(|line| line.contains(marker))
+            .expect("the prompt line is on screen") as u16
     }
 
     #[test]
@@ -1297,7 +1420,7 @@ mod tests {
             "{screen}"
         );
         assert!(
-            screen.contains("docs/▏"),
+            screen.contains("path: docs/"),
             "the input shows the inserted candidate: {screen}"
         );
         press(&mut app, 'x');

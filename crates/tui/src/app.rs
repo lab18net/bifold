@@ -74,6 +74,9 @@ pub struct Prompt {
     pub places: Option<PlaceList>,
     /// A line for the dialog's footer: what Ctrl+S / Delete just did.
     pub notice: Option<String>,
+    /// Where the edit point sits in `value`: a byte index on a char boundary
+    /// (== `value.len()` when at the end). Editing happens here, not at the end.
+    pub cursor: usize,
 }
 
 impl Prompt {
@@ -83,6 +86,48 @@ impl Prompt {
             list.clear_selection();
         }
         self.notice = None;
+    }
+
+    /// Replace the whole line (a recall, a completion, a picked shortcut):
+    /// the edit point goes to the end.
+    pub fn set_value(&mut self, text: String) {
+        self.cursor = text.len();
+        self.value = text;
+    }
+
+    /// Move the edit point one character left, if there is one.
+    pub fn cursor_left(&mut self) {
+        if let Some((at, _)) = self.value[..self.cursor].char_indices().next_back() {
+            self.cursor = at;
+        }
+    }
+
+    /// Move the edit point one character right, if there is one.
+    pub fn cursor_right(&mut self) {
+        if let Some(ch) = self.value[self.cursor..].chars().next() {
+            self.cursor += ch.len_utf8();
+        }
+    }
+
+    /// Delete the character before the edit point.
+    pub fn delete_back(&mut self) {
+        if let Some((at, _)) = self.value[..self.cursor].char_indices().next_back() {
+            self.value.drain(at..self.cursor);
+            self.cursor = at;
+        }
+    }
+
+    /// Delete the character at the edit point.
+    pub fn delete_ahead(&mut self) {
+        if let Some(ch) = self.value[self.cursor..].chars().next() {
+            self.value.drain(self.cursor..self.cursor + ch.len_utf8());
+        }
+    }
+
+    /// Type a character at the edit point.
+    pub fn insert(&mut self, ch: char) {
+        self.value.insert(self.cursor, ch);
+        self.cursor += ch.len_utf8();
     }
 }
 
@@ -297,7 +342,7 @@ impl App {
                         .completer
                         .tab(prompt.kind.input_kind(), &prompt.value, &cwd, backwards);
                 if let Some(text) = result.text.clone() {
-                    prompt.value = text;
+                    prompt.set_value(text);
                     prompt.recall.reset();
                     prompt.forget_pick();
                 }
@@ -307,16 +352,20 @@ impl App {
             // Go to: Up/Down pick a shortcut, Ctrl+S saves the path in the field as
             // one, Delete forgets the selected custom one. Dialog keys, fixed.
             KeyCode::Up | KeyCode::Down if prompt.places.is_some() => {
-                if let Some(list) = prompt.places.as_mut() {
+                let new_path = if let Some(list) = prompt.places.as_mut() {
                     let picked = if key.code == KeyCode::Up {
                         list.up()
                     } else {
                         list.down()
                     };
-                    if let Some(place) = picked {
-                        prompt.value = place.path.clone();
-                    }
+                    let new_path = picked.map(|place| place.path.clone());
                     list.window(places::VISIBLE);
+                    new_path
+                } else {
+                    None
+                };
+                if let Some(path) = new_path {
+                    prompt.set_value(path);
                 }
                 prompt.tab = Tab::default();
                 prompt.notice = None;
@@ -374,13 +423,48 @@ impl App {
                     prompt.recall.newer(history, &prompt.value)
                 };
                 if let Some(text) = recalled {
-                    prompt.value = text;
+                    prompt.set_value(text);
                     prompt.tab = Tab::default();
                 }
                 Mode::Prompt(prompt)
             }
+            // Line editing: fixed dialog keys, like Tab. ←/→ move, Home/End
+            // (and the readline Ctrl+A / Ctrl+E) jump, Delete removes forward
+            // — in Go to it keeps its meaning of forgetting a shortcut.
+            KeyCode::Left => {
+                prompt.cursor_left();
+                Mode::Prompt(prompt)
+            }
+            KeyCode::Right => {
+                prompt.cursor_right();
+                Mode::Prompt(prompt)
+            }
+            KeyCode::Home => {
+                prompt.cursor = 0;
+                Mode::Prompt(prompt)
+            }
+            KeyCode::End => {
+                prompt.cursor = prompt.value.len();
+                Mode::Prompt(prompt)
+            }
+            // The readline spelling of Home / End.
+            KeyCode::Char('a') if ctrl => {
+                prompt.cursor = 0;
+                Mode::Prompt(prompt)
+            }
+            KeyCode::Char('e') if ctrl => {
+                prompt.cursor = prompt.value.len();
+                Mode::Prompt(prompt)
+            }
+            KeyCode::Delete if prompt.places.is_none() => {
+                prompt.delete_ahead();
+                prompt.recall.reset();
+                prompt.forget_pick();
+                prompt.tab = Tab::default();
+                Mode::Prompt(prompt)
+            }
             KeyCode::Backspace => {
-                prompt.value.pop();
+                prompt.delete_back();
                 prompt.recall.reset();
                 prompt.forget_pick();
                 prompt.tab = Tab::default();
@@ -388,13 +472,14 @@ impl App {
             }
             KeyCode::Char('u') if ctrl => {
                 prompt.value.clear();
+                prompt.cursor = 0;
                 prompt.recall.reset();
                 prompt.forget_pick();
                 prompt.tab = Tab::default();
                 Mode::Prompt(prompt)
             }
             KeyCode::Char(ch) if !ctrl => {
-                prompt.value.push(ch);
+                prompt.insert(ch);
                 prompt.recall.reset();
                 prompt.forget_pick();
                 prompt.tab = Tab::default();
@@ -540,7 +625,8 @@ impl App {
         };
         Mode::Prompt(Prompt {
             kind,
-            value,
+            value: value.clone(),
+            cursor: value.len(),
             title,
             completer: Completer::default(),
             tab: Tab::default(),
@@ -742,6 +828,10 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn key_with_ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
     }
 
     fn fixture() -> (tempfile::TempDir, App) {
@@ -1524,6 +1614,103 @@ mod tests {
             Mode::Prompt(p) => p.value.clone(),
             other => panic!("expected a prompt, got {other:?}"),
         }
+    }
+
+    fn prompt_cursor(app: &App) -> usize {
+        match &app.mode {
+            Mode::Prompt(p) => p.cursor,
+            other => panic!("expected a prompt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn input_lines_edit_at_the_cursor_not_only_at_the_end() {
+        let (_dir, mut app) = fixture();
+        app.on_key(key(KeyCode::Char('!')));
+        for ch in "abc".chars() {
+            app.on_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(prompt_value(&app), "abc");
+        assert_eq!(
+            prompt_cursor(&app),
+            3,
+            "typing leaves the point after itself"
+        );
+
+        // Left twice, type in the middle.
+        app.on_key(key(KeyCode::Left));
+        app.on_key(key(KeyCode::Left));
+        assert_eq!(prompt_cursor(&app), 1);
+        app.on_key(key(KeyCode::Char('X')));
+        assert_eq!(prompt_value(&app), "aXbc");
+        assert_eq!(prompt_cursor(&app), 2);
+
+        // Backspace removes before the point, Delete after it.
+        app.on_key(key(KeyCode::Backspace));
+        assert_eq!(prompt_value(&app), "abc");
+        assert_eq!(prompt_cursor(&app), 1);
+        app.on_key(key(KeyCode::Delete));
+        assert_eq!(prompt_value(&app), "ac");
+
+        // Home / End (and their readline spelling) jump; Ctrl+U clears.
+        app.on_key(key(KeyCode::End));
+        app.on_key(key(KeyCode::Char('q')));
+        assert_eq!(prompt_value(&app), "acq");
+        app.on_key(key(KeyCode::Home));
+        app.on_key(key(KeyCode::Char('z')));
+        assert_eq!(prompt_value(&app), "zacq");
+        app.on_key(key_with_ctrl('a'));
+        app.on_key(key(KeyCode::Delete));
+        assert_eq!(prompt_value(&app), "acq");
+        app.on_key(key_with_ctrl('e'));
+        app.on_key(key(KeyCode::Char('!')));
+        assert_eq!(prompt_value(&app), "acq!");
+
+        // The point never leaves the line, whatever the mix of keys.
+        for _ in 0..4 {
+            app.on_key(key(KeyCode::Left));
+        }
+        assert_eq!(prompt_cursor(&app), 0);
+        app.on_key(key(KeyCode::Backspace));
+        app.on_key(key(KeyCode::Delete));
+        assert_eq!(prompt_value(&app), "cq!");
+        app.on_key(key_with_ctrl('u'));
+        assert_eq!(prompt_value(&app), "");
+        assert_eq!(prompt_cursor(&app), 0);
+    }
+
+    #[test]
+    fn multibyte_characters_move_whole_in_input_lines() {
+        let (_dir, mut app) = fixture();
+        app.on_key(key(KeyCode::Char('!')));
+        for ch in "привет".chars() {
+            app.on_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(prompt_value(&app), "привет");
+        app.on_key(key(KeyCode::Left));
+        app.on_key(key(KeyCode::Char('ы')));
+        assert_eq!(prompt_value(&app), "привеыт");
+        app.on_key(key(KeyCode::Backspace));
+        assert_eq!(prompt_value(&app), "привет");
+    }
+
+    #[test]
+    fn a_prefilled_input_starts_with_the_point_at_the_end() {
+        let (_dir, mut app) = fixture();
+        app.on_key(key(KeyCode::F(5)));
+        let prefill = prompt_value(&app);
+        assert!(!prefill.is_empty());
+        assert_eq!(prompt_cursor(&app), prefill.len());
+        // Typing appends, like before.
+        app.on_key(key(KeyCode::Char('z')));
+        assert!(prompt_value(&app).ends_with('z'));
+        // The point also works inside a prefilled line: one left, and the
+        // next character lands before the end, not after it.
+        app.on_key(key(KeyCode::Left));
+        app.on_key(key(KeyCode::Char('!')));
+        let value = prompt_value(&app);
+        assert!(value.ends_with("!z"), "{value}");
+        assert_eq!(prompt_cursor(&app), value.len() - 1);
     }
 
     fn prompt_tab(app: &App) -> bifold_core::complete::Tab {

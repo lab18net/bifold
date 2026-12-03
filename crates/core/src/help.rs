@@ -178,6 +178,9 @@ pub fn pages(map: &Keymap, ctx: &HelpContext) -> Vec<HelpPage> {
         note(
             "Tab completes folders, names and programs in every input (Shift+Tab goes back). Sort key and order, and hidden files, are remembered when you quit.",
         ),
+        note(
+            "Every input line is editable: ←/→ move the edit point, Home/End (Ctrl+A/E) jump, Backspace and Delete remove before and at it, Ctrl+U clears.",
+        ),
     ];
 
     let viewer = vec![
