@@ -1330,8 +1330,10 @@ impl GuiApp {
                         "command cannot be empty",
                     ))
                 } else {
+                    // History keeps the raw line (with `$f`); only the command
+                    // that runs gets it expanded to the entry under the cursor.
                     self.session.history.push(&value);
-                    self.start_command(value)
+                    self.start_command(self.session.expand_run_placeholders(&value))
                 }
             }
             DialogKind::Delete { targets, mode } => self.session.start_delete(&targets, mode),
@@ -2884,6 +2886,38 @@ mod tests {
         let here = fs::canonicalize(dir.path().join("left")).unwrap();
         assert_eq!(lines[0], here.display().to_string());
         assert_eq!(lines[1], "arbitrary");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_run_dialog_expands_dollar_f_to_the_cursor_entry() {
+        let (dir, mut app) = script_fixture();
+        fs::write(dir.path().join("left/a b.txt"), b"hello").unwrap();
+        app.session.reload_all();
+        let at = app.session.panes[LEFT]
+            .entries
+            .iter()
+            .position(|e| e.name == "a b.txt")
+            .unwrap();
+        app.session.panes[LEFT].cursor = at;
+
+        app.submit_dialog(Dialog {
+            kind: DialogKind::Run,
+            text: "cat $f".into(),
+        });
+        wait_for_command(&mut app);
+        let lines = app.viewer.as_ref().expect("output").preview.plain_lines();
+        assert_eq!(lines, ["hello"]);
+        assert_eq!(
+            app.session.last_run.as_ref().unwrap().command,
+            "cat 'a b.txt'",
+            "the command that ran is the expanded one"
+        );
+        assert_eq!(
+            app.session.history.entries(),
+            ["cat $f"],
+            "history keeps the placeholder raw"
+        );
     }
 
     #[cfg(unix)]

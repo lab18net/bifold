@@ -309,6 +309,12 @@ line in the active pane's folder: `!` then `make test`, `git status`,
 available, also when `run_executables = false`. The desktop has the same thing
 as the **Run…** toolbar button.
 
+In the run line **`$f`** stands for the entry under the cursor in the active
+pane — `gzip -9 $f` becomes `gzip -9 'my file.txt'` — inserted as one quoted
+word, so names with spaces are safe, and expanded again on every run. History
+recalls the raw line, so a remembered `$f` command works on whatever is under
+the cursor then.
+
 In the run line **`Up`** brings back the previous command and **`Down`** moves
 forward again, ending at whatever you had typed before pressing `Up`. Typing
 after a recall starts over from the newest command; a command you run again moves

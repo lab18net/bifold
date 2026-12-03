@@ -161,7 +161,7 @@ pub fn pages(map: &Keymap, ctx: &HelpContext) -> Vec<HelpPage> {
         ),
         heading("Running programs"),
         note(
-            "Enter on an executable shows an editable run line; ! opens an empty one. Up/Down recall commands.",
+            "Enter on an executable shows an editable run line; ! opens an empty one. Up/Down recall commands; $f stands for the entry under the cursor (quoted, so spaces are safe).",
         ),
         heading("Safety"),
         note(

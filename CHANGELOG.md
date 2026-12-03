@@ -17,6 +17,11 @@ All notable changes to Bifold are recorded here. The format follows
   whole. Works in every prompt: copy/move, rename, new folder/file, go to, run
   line and filter. In Go to, `Delete` keeps its meaning of forgetting a shortcut;
   the desktop inputs already had full editing.
+- In the run line, `$f` stands for the entry under the cursor in the active pane
+  (both front ends): `gzip -9 $f` becomes `gzip -9 'my file.txt'` — one quoted
+  word, so names with spaces are safe. Every occurrence expands, and history
+  recalls the raw line, so a remembered `$f` command works on whatever is under
+  the cursor then.
 
 ### Fixed
 

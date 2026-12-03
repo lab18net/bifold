@@ -659,8 +659,11 @@ impl App {
                 if value.is_empty() {
                     return self.fail("command cannot be empty");
                 }
+                // History keeps the raw line (with `$f`); only the command
+                // that runs gets it expanded to the entry under the cursor.
                 self.session.history.push(&value);
-                self.pending_run = Some((value, self.session.pane().path.clone()));
+                let command = self.session.expand_run_placeholders(&value);
+                self.pending_run = Some((command, self.session.pane().path.clone()));
                 Ok(())
             }
             PromptKind::NewFile => {
@@ -1436,6 +1439,35 @@ mod tests {
         let (command, cwd) = app.pending_run.take().expect("queued for the event loop");
         assert_eq!(command, "ls -l | wc -l");
         assert_eq!(cwd, fs::canonicalize(dir.path().join("left")).unwrap());
+    }
+
+    #[test]
+    fn the_run_line_expands_dollar_f_and_history_keeps_it_raw() {
+        let (dir, mut app) = fixture();
+        fs::write(dir.path().join("left/a b.txt"), b"x").unwrap();
+        app.session.pane_mut().reload();
+        let at = app
+            .session
+            .pane()
+            .entries
+            .iter()
+            .position(|e| e.name == "a b.txt")
+            .unwrap();
+        app.session.pane_mut().cursor = at;
+
+        app.on_key(key(KeyCode::Char('!')));
+        for ch in "cp $f $f.bak".chars() {
+            app.on_key(key(KeyCode::Char(ch)));
+        }
+        app.on_key(key(KeyCode::Enter));
+        let (command, cwd) = app.pending_run.take().expect("queued to run");
+        assert_eq!(command, "cp 'a b.txt' 'a b.txt'.bak");
+        assert_eq!(cwd, app.session.pane().path);
+        assert_eq!(
+            app.session.history.entries(),
+            ["cp $f $f.bak"],
+            "recall brings the placeholder back, reusable on another entry"
+        );
     }
 
     #[cfg(unix)]

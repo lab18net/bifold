@@ -273,6 +273,18 @@ impl Session {
             .then(|| crate::runcmd::command_for(&entry.name))
     }
 
+    /// Expand `$f` in a run line to the entry under the active pane's cursor:
+    /// one shell-quoted word, so names with spaces survive `sh -c`. Nothing
+    /// under the cursor makes it an empty word.
+    pub fn expand_run_placeholders(&self, command: &str) -> String {
+        let word = self
+            .pane()
+            .cursor_entry()
+            .map(|entry| crate::runcmd::quote_word(&entry.name))
+            .unwrap_or_default();
+        command.replace("$f", &word)
+    }
+
     /// How long the desktop waits for a run command before detaching.
     pub fn run_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.config.run_timeout_ms.max(1))
@@ -1084,6 +1096,44 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn dollar_f_in_a_run_line_expands_to_the_cursor_entry() {
+        let dir = fixture();
+        fs::write(dir.path().join("left/a b.txt"), b"x").unwrap();
+        fs::write(dir.path().join("left/plain.txt"), b"x").unwrap();
+        let mut session = Session::new_at(&dir.path().join("left"), &dir.path().join("right"));
+        let at = |session: &Session, name: &str| {
+            session.panes[LEFT]
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .unwrap()
+        };
+
+        // Quoted, so a name with spaces survives `sh -c`.
+        session.panes[LEFT].cursor = at(&session, "a b.txt");
+        assert_eq!(
+            session.expand_run_placeholders("gzip -9 $f"),
+            "gzip -9 'a b.txt'"
+        );
+        assert_eq!(
+            session.expand_run_placeholders("cp $f $f.bak"),
+            "cp 'a b.txt' 'a b.txt'.bak",
+            "every occurrence expands"
+        );
+
+        // A plain name needs no quotes.
+        session.panes[LEFT].cursor = at(&session, "plain.txt");
+        assert_eq!(session.expand_run_placeholders("md5 $f"), "md5 plain.txt");
+
+        // Nothing under the cursor: `$f` becomes an empty word.
+        session.switch();
+        assert_eq!(session.expand_run_placeholders("gzip $f"), "gzip ");
+
+        // No placeholder, no change.
+        assert_eq!(session.expand_run_placeholders("ls -la"), "ls -la");
+    }
+
     #[test]
     fn run_suggestion_only_for_executable_files() {
         use std::os::unix::fs::PermissionsExt;
